@@ -89,7 +89,7 @@ static struct font *load_font(enum font_face type)
 #endif
 	};
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 	static const char *const default_font_env[2][2] = {
 		{ [FONT_GOTHIC] = "XSYSTEM4_FONT_GOTHIC", [FONT_MINCHO] = "XSYSTEM4_FONT_MINCHO" },
 		{ [FONT_GOTHIC] = "XSYSTEM4_FONT_GOTHIC_SC", [FONT_MINCHO] = "XSYSTEM4_FONT_MINCHO_SC" },
@@ -101,7 +101,7 @@ static struct font *load_font(enum font_face type)
 	// user specified font
 	if (config.font_paths[type] && (font = ft_font_load(config.font_paths[type])))
 		return font;
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 	// platform default set by the launcher
 	const char *env_font = getenv(default_font_env[use_sc_fonts][type]);
 	if (env_font && *env_font && (font = ft_font_load(env_font))) {
@@ -692,12 +692,13 @@ int gfx_render_text(Texture *dst, float x, int y, char *msg, struct text_style *
 
 void gfx_render_dash_text(Texture *dst, struct text_style *ts)
 {
+	// the temporary glyph mirrors dst's (possibly supersampled) density
 	Texture glyph;
-	gfx_init_texture_rgba(&glyph, dst->w, dst->h, COLOR(0, 0, 0, 0));
+	gfx_init_texture_rgba_ss(&glyph, TEX_LW(dst), TEX_LH(dst), COLOR(0, 0, 0, 0), TEX_SS(dst));
 
 	// draw a horizontal line
 	int x = lroundf(ts->size * 0.12f);
-	int w = dst->w - x * 2;
+	int w = TEX_LW(dst) - x * 2;
 	int h = max(1, lroundf(ts->size * 0.06f));
 	int y = (ts->size - h) / 2;
 	gfx_fill(&glyph, x, y, w, h, 255, 255, 255);

@@ -4,6 +4,7 @@
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -132,6 +133,11 @@ def compile_and_run(c_src: str, extra_sources: list[Path], extra_flags: list[str
         src_path = tmp / "harness.c"
         bin_path = tmp / "harness"
         src_path.write_text(c_src, encoding="utf-8")
+        flags = list(extra_flags or [])
+        if sys.platform == "darwin":
+            if "-lwebp" in flags and "-lsharpyuv" not in flags:
+                flags.append("-lsharpyuv")
+            flags.extend(["-framework", "CoreFoundation", "-liconv"])
         cmd = [
             cc,
             "-std=c11",
@@ -152,7 +158,7 @@ def compile_and_run(c_src: str, extra_sources: list[Path], extra_flags: list[str
             *sdl_cflags(),
             str(src_path),
             *[str(p) for p in extra_sources],
-            *(extra_flags or []),
+            *flags,
             "-o",
             str(bin_path),
         ]

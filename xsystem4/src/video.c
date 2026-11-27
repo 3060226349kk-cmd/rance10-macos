@@ -56,6 +56,9 @@ static Texture *switch_menu_surface;
 #include "gfx/font.h"
 #include "mixer.h"
 #endif
+#ifdef ALICEHUB_MACOS
+#include "EnginePlatformMac.h"
+#endif
 
 struct sdl_private sdl;
 
@@ -130,6 +133,48 @@ static bool pinned_draw_bound;
 static struct texture main_surface;
 static struct texture *view = &main_surface;
 static GLint max_texture_size;
+
+/*
+ * Supersampling factor for runtime-generated content (main surface, glyphs,
+ * text surfaces). The game's logical resolution is fixed (e.g. 1024x768); on a
+ * HiDPI display the drawable has 2x as many pixels, so rendering at logical
+ * resolution and letting the final blit upscale it makes text soft. With
+ * render_scale = 2 those surfaces are rendered at the panel's density while
+ * every caller keeps working in logical coordinates (see Texture.ss).
+ *
+ * XSYS4_RENDER_SCALE: unset or 1 = off, "auto" = 2 when the drawable is at
+ * least 1.5x the window size, 2..3 = forced.
+ */
+static int render_scale = 1;
+
+int gfx_get_render_scale(void)
+{
+	return render_scale;
+}
+
+static void init_render_scale(void)
+{
+	render_scale = 1;
+	const char *env = getenv("XSYS4_RENDER_SCALE");
+	if (!env || !*env)
+		return;
+	if (!strcmp(env, "auto")) {
+		int ww = 0, wh = 0, dw = 0, dh = 0;
+		SDL_GetWindowSize(sdl.window, &ww, &wh);
+		SDL_GL_GetDrawableSize(sdl.window, &dw, &dh);
+		if (ww > 0 && wh > 0 && (float)dw / ww >= 1.5f)
+			render_scale = 2;
+	} else {
+		int n = atoi(env);
+		if (n >= 1)
+			render_scale = n > 3 ? 3 : n;
+	}
+	// The main surface must fit in a texture.
+	while (render_scale > 1 && (config.view_width * render_scale > max_texture_size
+			|| config.view_height * render_scale > max_texture_size))
+		render_scale--;
+	NOTICE("GFX render scale: %dx", render_scale);
+}
 
 struct tracked_tex_entry {
 	GLuint handle;
@@ -681,6 +726,8 @@ static void android_perf_pacing_fini(void)
 	android_adpf_close_session();
 	android_reset_pacer_timestamps();
 }
+#elif defined(ALICEHUB_MACOS)
+static bool wait_vsync = true;
 #else
 static bool wait_vsync = false;
 #endif
@@ -858,6 +905,13 @@ static int gl_initialize(void)
 
 static void set_window_title(void)
 {
+#ifdef ALICEHUB_MACOS
+	const char *app_title = alicehub_macos_window_title();
+	if (app_title && app_title[0]) {
+		SDL_SetWindowTitle(sdl.window, app_title);
+		return;
+	}
+#endif
 	char title[1024] = { [1023] = 0 };
 	char *game_name = sjis_filename2utf(config.game_name, 0);
 	snprintf(title, 1023, "%s - XSystem4", game_name);
@@ -931,19 +985,26 @@ static void init_window_size(void)
 
 	int w, h;
 	SDL_GetWindowSize(sdl.window, &w, &h);
-	if (bounds.w > w && bounds.h > h)
+	int border_top = 0, border_left = 0, border_bot = 0, border_right = 0;
+	if (SDL_GetWindowBordersSize(sdl.window, &border_top, &border_left, &border_bot, &border_right) < 0) {
+		border_top = border_left = border_bot = border_right = 0;
+	}
+	int avail_w = bounds.w - (border_left + border_right);
+	int avail_h = bounds.h - (border_top + border_bot);
+	if (avail_w <= 0 || avail_h <= 0 || (w <= avail_w && h <= avail_h))
 		return;
 
-	int border_top, border_bot;
-	if (SDL_GetWindowBordersSize(sdl.window, &border_top, NULL, &border_bot, NULL) < 0)
-		return;
-
-	int scaled_h = bounds.h - (border_top + border_bot);
-	int scaled_w = ((float)scaled_h / h) * w;
-	int scaled_x = bounds.w / 2 - scaled_w / 2;
+	double sx = (double)avail_w / (double)w;
+	double sy = (double)avail_h / (double)h;
+	double scale = sx < sy ? sx : sy;
+	int scaled_w = (int)(w * scale);
+	int scaled_h = (int)(h * scale);
+	int pos_x = bounds.x + border_left + (avail_w - scaled_w) / 2;
+	int pos_y = bounds.y + border_top + (avail_h - scaled_h) / 2;
 
 	SDL_SetWindowSize(sdl.window, scaled_w, scaled_h);
-	SDL_SetWindowPosition(sdl.window, bounds.x + scaled_x, bounds.y + border_top);
+	SDL_SetWindowPosition(sdl.window, pos_x, pos_y);
+	gfx_update_screen_scale();
 #endif
 }
 
@@ -999,6 +1060,8 @@ int gfx_init(void)
 	SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 	SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
 	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+#elif defined(ALICEHUB_MACOS)
+	alicehub_macos_configure_angle_libraries();
 #endif
 
 	uint32_t flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO;
@@ -1021,10 +1084,14 @@ int gfx_init(void)
 	uint32_t window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
 #ifdef ALICEHUB_IOS
 	window_flags |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI;
+#elif defined(ALICEHUB_MACOS)
+	window_flags |= SDL_WINDOW_ALLOW_HIGHDPI;
 #endif
 	gfx_create_window_and_context(window_flags);
 #ifdef ALICEHUB_IOS
 	alicehub_ios_prepare_window(sdl.window);
+#elif defined(ALICEHUB_MACOS)
+	alicehub_macos_prepare_window(sdl.window);
 #endif
 
 #ifndef USE_GLES
@@ -1040,6 +1107,7 @@ int gfx_init(void)
 #endif
 	gl_initialize();
 	gfx_draw_init();
+	init_render_scale();
 	gfx_set_window_logical_size(config.view_width, config.view_height);
 	init_window_size();
 #if !defined(__ANDROID__) && !defined(ALICEHUB_IOS)
@@ -1136,8 +1204,11 @@ Texture *gfx_main_surface(void)
 	return &main_surface;
 }
 
+// w, h: logical size. The texture is render_scale times larger.
 static void main_surface_init(int w, int h)
 {
+	w *= render_scale;
+	h *= render_scale;
 	gfx_delete_texture(&main_surface);
 
 	glGenTextures(1, &main_surface.handle);
@@ -1151,6 +1222,7 @@ static void main_surface_init(int w, int h)
 
 	main_surface.w = w;
 	main_surface.h = h;
+	main_surface.ss = render_scale;
 	main_surface.opaque = true;
 	main_surface.ctx_gen = gfx_ctx_gen;
 	track_live_texture(main_surface.handle, w, h, GL_RGB, false);
@@ -1196,7 +1268,7 @@ void gfx_toggle_fullscreen(void)
 void gfx_update_screen_scale(void)
 {
 	int display_w = 0, display_h = 0;
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 	SDL_GetWindowSize(sdl.window, &display_w, &display_h);
 #else
 	SDL_GL_GetDrawableSize(sdl.window, &display_w, &display_h);
@@ -1204,29 +1276,39 @@ void gfx_update_screen_scale(void)
 	if (display_w <= 0 || display_h <= 0 || sdl.w <= 0 || sdl.h <= 0)
 		return;
 
-	if (display_w * sdl.h == display_h * sdl.w) {
+	int safe_top = 0;
+#ifdef ALICEHUB_MACOS
+	safe_top = alicehub_macos_fullscreen_safe_top_inset(sdl.window);
+	if (safe_top < 0 || safe_top >= display_h)
+		safe_top = 0;
+#endif
+	int avail_h = display_h - safe_top;
+	if (avail_h <= 0)
+		return;
+
+	if (display_w * sdl.h == avail_h * sdl.w) {
 		// The aspect ratios are the same, just scale appropriately.
 		sdl.viewport.x = 0;
-		sdl.viewport.y = 0;
+		sdl.viewport.y = safe_top;
 		sdl.viewport.w = display_w;
-		sdl.viewport.h = display_h;
+		sdl.viewport.h = avail_h;
 		return;
 	}
 
 	double logical_aspect = (double)sdl.w / sdl.h;
-	double display_aspect = (double)display_w / display_h;
+	double display_aspect = (double)display_w / avail_h;
 	if (logical_aspect > display_aspect) {
 		// letterbox
 		sdl.viewport.w = display_w;
 		sdl.viewport.h = sdl.h * display_w / sdl.w;
 		sdl.viewport.x = 0;
-		sdl.viewport.y = (display_h - sdl.viewport.h) / 2;
+		sdl.viewport.y = safe_top + (avail_h - sdl.viewport.h) / 2;
 	} else {
 		// pillarbox (side bars)
-		sdl.viewport.w = sdl.w * display_h / sdl.h;
-		sdl.viewport.h = display_h;
+		sdl.viewport.w = sdl.w * avail_h / sdl.h;
+		sdl.viewport.h = avail_h;
 		sdl.viewport.x = (display_w - sdl.viewport.w) / 2;
-		sdl.viewport.y = 0;
+		sdl.viewport.y = safe_top;
 	}
 }
 
@@ -1236,6 +1318,11 @@ void gfx_set_wait_vsync(bool wait)
 	if (gfx_initialized)
 		SDL_GL_SetSwapInterval(wait ? 1 : 0);
 	gfx_reset_frame_pacer();
+}
+
+bool gfx_get_wait_vsync(void)
+{
+	return wait_vsync;
 }
 
 void gfx_reset_frame_pacer(void)
@@ -1404,25 +1491,32 @@ static void gfx_refresh_viewport_if_needed(void)
 {
 	static int last_display_w = 0, last_display_h = 0;
 	static int last_logical_w = 0, last_logical_h = 0;
+	static int last_safe_top = 0;
 	if (!sdl.window)
 		return;
 	int display_w = 0, display_h = 0;
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 	SDL_GetWindowSize(sdl.window, &display_w, &display_h);
 #else
 	SDL_GL_GetDrawableSize(sdl.window, &display_w, &display_h);
 #endif
 	if (display_w <= 0 || display_h <= 0 || sdl.w <= 0 || sdl.h <= 0)
 		return;
+	int safe_top = 0;
+#ifdef ALICEHUB_MACOS
+	safe_top = alicehub_macos_fullscreen_safe_top_inset(sdl.window);
+#endif
 	if (sdl.viewport.w <= 0 || sdl.viewport.h <= 0 ||
 			display_w != last_display_w || display_h != last_display_h ||
-			sdl.w != last_logical_w || sdl.h != last_logical_h) {
+			sdl.w != last_logical_w || sdl.h != last_logical_h ||
+			safe_top != last_safe_top) {
 		gfx_update_screen_scale();
 		if (sdl.viewport.w > 0 && sdl.viewport.h > 0) {
 			last_display_w = display_w;
 			last_display_h = display_h;
 			last_logical_w = sdl.w;
 			last_logical_h = sdl.h;
+			last_safe_top = safe_top;
 		}
 	}
 }
@@ -1455,6 +1549,8 @@ void gfx_swap(void)
 	pinned_draw_bound = false;
 #ifdef ALICEHUB_IOS
 	alicehub_ios_bind_drawable(sdl.window, &sdl.viewport);
+#elif defined(ALICEHUB_MACOS)
+	alicehub_macos_bind_drawable(sdl.window, &sdl.viewport);
 #else
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	glViewport(sdl.viewport.x, sdl.viewport.y, sdl.viewport.w, sdl.viewport.h);
@@ -1576,7 +1672,7 @@ void gfx_swap(void)
 #endif
 
 	glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
-	glViewport(0, 0, sdl.w, sdl.h);
+	glViewport(0, 0, main_surface.w, main_surface.h);
 
 	gfx_update_frame_rate_counter();
 #ifdef __SWITCH__
@@ -1584,6 +1680,9 @@ void gfx_swap(void)
 		return;
 #endif
 	modifier_on_frame();
+#ifdef ALICEHUB_MACOS
+	alicehub_macos_on_frame(sdl.window);
+#endif
 }
 
 #ifdef __SWITCH__
@@ -1703,8 +1802,8 @@ bool gfx_recover_gl_if_needed(void)
 	main_surface_fb = 0;
 
 	GLuint old_main_handle = main_surface.handle;
-	int mw = main_surface.w > 0 ? main_surface.w : (sdl.w > 0 ? sdl.w : config.view_width);
-	int mh = main_surface.h > 0 ? main_surface.h : (sdl.h > 0 ? sdl.h : config.view_height);
+	int mw = main_surface.w > 0 ? TEX_LW(&main_surface) : (sdl.w > 0 ? sdl.w : config.view_width);
+	int mh = main_surface.h > 0 ? TEX_LH(&main_surface) : (sdl.h > 0 ? sdl.h : config.view_height);
 	main_surface.handle = 0;
 	main_surface.ctx_gen = 0;
 
@@ -1712,7 +1811,7 @@ bool gfx_recover_gl_if_needed(void)
 	if (mw > 0 && mh > 0) {
 		main_surface_init(mw, mh);
 		if (has_backup_main_surface && backup_main_surface.pixels &&
-		    backup_main_surface.w == mw && backup_main_surface.h == mh) {
+		    backup_main_surface.w == main_surface.w && backup_main_surface.h == main_surface.h) {
 			upload_backup_entry(&backup_main_surface, main_surface.handle);
 		} else {
 			glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
@@ -1751,8 +1850,8 @@ bool gfx_recover_gl_if_needed(void)
 		reset_callbacks[i].cb(reset_callbacks[i].user);
 
 	glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
-	if (sdl.w > 0 && sdl.h > 0)
-		glViewport(0, 0, sdl.w, sdl.h);
+	if (main_surface.w > 0 && main_surface.h > 0)
+		glViewport(0, 0, main_surface.w, main_surface.h);
 #ifdef __ANDROID__
 	SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
 #endif
@@ -1860,7 +1959,7 @@ void _gfx_render_texture(struct shader *s, struct texture *t, Rectangle *r, void
 		return;
 	}
 
-	mat4 world_transform = WORLD_TRANSFORM(t->w, t->h, r ? r->x : 0, r ? r->y : 0);
+	mat4 world_transform = WORLD_TRANSFORM(TEX_LW(t), TEX_LH(t), r ? r->x : 0, r ? r->y : 0);
 
 	struct gfx_render_job job = {
 		.shader = s,
@@ -1890,8 +1989,8 @@ void gfx_render_quadrilateral(struct texture *t, struct gfx_vertex vertices[4])
 	struct gfx_vertex buf[4];
 	memcpy(buf, vertices, sizeof(struct gfx_vertex) * 4);
 	for (int i = 0; i < 4; i++) {
-		buf[i].u /= t->w;
-		buf[i].v /= t->h;
+		buf[i].u /= TEX_LW(t);
+		buf[i].v /= TEX_LH(t);
 	}
 
 	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.quad_vbo);
@@ -1920,6 +2019,7 @@ static void init_texture(struct texture *t, int w, int h)
 
 	t->w = w;
 	t->h = h;
+	t->ss = 1;
 	t->opaque = false;
 	t->ctx_gen = gfx_ctx_gen;
 }
@@ -2002,6 +2102,22 @@ void gfx_init_texture_rgba(struct texture *t, int w, int h, SDL_Color color)
 	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
 }
 
+void gfx_init_texture_rgba_ss(struct texture *t, int w, int h, SDL_Color color, int ss)
+{
+	if (ss <= 1) {
+		gfx_init_texture_rgba(t, w, h, color);
+		return;
+	}
+	gfx_init_texture_rgba(t, w * ss, h * ss, color);
+	t->ss = ss;
+}
+
+void gfx_init_texture_blank_like(struct texture *t, Texture *like)
+{
+	gfx_init_texture_blank(t, like->w, like->h);
+	t->ss = TEX_SS(like);
+}
+
 void gfx_init_texture_rgb(struct texture *t, int w, int h, SDL_Color color)
 {
 	if (w > max_texture_size) {
@@ -2053,6 +2169,7 @@ void gfx_copy_main_surface(struct texture *dst)
 	init_texture(dst, main_surface.w, main_surface.h);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, main_surface_fb);
 	glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, main_surface.w, main_surface.h, 0);
+	dst->ss = main_surface.ss;
 	dst->opaque = true;
 	track_live_texture(dst->handle, main_surface.w, main_surface.h, GL_RGB, false);
 }
@@ -2072,6 +2189,7 @@ void gfx_delete_texture(struct texture *t)
 			offscreen_read_tex = 0;
 		invalidate_remap_target(t->handle);
 		untrack_live_texture(t->handle);
+		gfx_draw_invalidate_glyph_cache(t->handle);
 		glDeleteTextures(1, &t->handle);
 	}
 	t->handle = 0;
@@ -2101,7 +2219,7 @@ void gfx_end_draw_target(void)
 	pinned_draw_tex = 0;
 	pinned_draw_bound = false;
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, main_surface_fb);
-	glViewport(0, 0, sdl.w, sdl.h);
+	glViewport(0, 0, main_surface.w, main_surface.h);
 }
 
 void gfx_flush_draw_target(Texture *t)
@@ -2163,7 +2281,7 @@ void gfx_reset_framebuffer(GLenum target, GLuint fbo)
 	}
 	pinned_draw_bound = false;
 	glBindFramebuffer(target, main_surface_fb);
-	glViewport(0, 0, sdl.w, sdl.h);
+	glViewport(0, 0, main_surface.w, main_surface.h);
 }
 
 SDL_Color gfx_get_pixel(Texture *t, int x, int y)
@@ -2173,7 +2291,7 @@ SDL_Color gfx_get_pixel(Texture *t, int x, int y)
 	GLuint fbo = gfx_set_framebuffer(GL_READ_FRAMEBUFFER, t, 0, 0, t->w, t->h);
 
 	uint8_t pixel[4];
-	glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+	glReadPixels(x * TEX_SS(t), y * TEX_SS(t), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
 
 	gfx_reset_framebuffer(GL_READ_FRAMEBUFFER, fbo);
 

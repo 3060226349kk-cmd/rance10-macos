@@ -39,7 +39,18 @@ typedef struct texture {
 	int w, h;
 	bool opaque;
 	uint32_t ctx_gen;
+	// Supersampling factor (HiDPI): the texture stores w x h *physical*
+	// pixels that span (w/ss) x (h/ss) *logical* pixels. 0 (zeroed memory)
+	// and 1 both mean the texture is at logical resolution. Only content
+	// generated at runtime (main surface, glyphs, text surfaces) is ever
+	// created with ss > 1; every draw path takes logical coordinates and
+	// scales them by the texture's ss, so ss = 1 behaves exactly as before.
+	int ss;
 } Texture;
+
+#define TEX_SS(t) ((t)->ss > 0 ? (t)->ss : 1)
+#define TEX_LW(t) ((t)->w / TEX_SS(t))
+#define TEX_LH(t) ((t)->h / TEX_SS(t))
 
 struct gfx_render_job;
 
@@ -85,12 +96,17 @@ bool gfx_is_fullscreen(void);
 void gfx_toggle_fullscreen(void);
 void gfx_update_screen_scale(void);
 void gfx_set_wait_vsync(bool wait);
+bool gfx_get_wait_vsync(void);
 void gfx_reset_frame_pacer(void);
 void gfx_android_on_background(void);
 void gfx_android_on_foreground(void);
 void gfx_android_delay(Uint32 ms);
 bool gfx_android_consume_lifecycle_event(Uint32 event_type);
 float gfx_get_frame_rate(void);
+// Supersampling factor for runtime-generated content (1 = off). Chosen once at
+// gfx_init() from XSYS4_RENDER_SCALE: unset/1 = off, "auto" = 2 on HiDPI
+// displays, 2..3 = forced.
+int gfx_get_render_scale(void);
 
 void gfx_load_shader(struct shader *dst, const char *vertex_shader_path, const char *fragment_shader_path);
 GLuint gfx_load_shader_file(const char *path, GLenum type, const char *defines);
@@ -124,6 +140,10 @@ void gfx_render_quadrilateral(struct texture *t, struct gfx_vertex vertices[4]);
 void gfx_init_texture_blank(struct texture *t, int w, int h);
 void gfx_init_texture_with_cg(struct texture *t, struct cg *cg);
 void gfx_init_texture_rgba(struct texture *t, int w, int h, SDL_Color color);
+// Logical w x h texture stored at ss x the resolution (ss <= 1: plain texture).
+void gfx_init_texture_rgba_ss(struct texture *t, int w, int h, SDL_Color color, int ss);
+// Blank texture with the same physical size and supersampling as `like`.
+void gfx_init_texture_blank_like(struct texture *t, Texture *like);
 void gfx_init_texture_rgb(struct texture *t, int w, int h, SDL_Color color);
 void gfx_init_texture_with_pixels(struct texture *t, int w, int h, void *pixels);
 void gfx_init_texture_amap(struct texture *t, int w, int h, uint8_t *amap, SDL_Color color);
@@ -142,6 +162,7 @@ int gfx_save_texture(Texture *t, const char *path, enum cg_type);
 
 // drawing
 void gfx_draw_init(void);
+void gfx_draw_invalidate_glyph_cache(GLuint glyph_handle);
 void gfx_copy(struct texture *dst, int dx, int dy, struct texture *src, int sx, int sy, int w, int h);
 void gfx_copy_bright(struct texture *dst, int dx, int dy, struct texture *src, int sx, int sy, int w, int h, int rate);
 void gfx_copy_amap(struct texture *dst, int dx, int dy, struct texture *src, int sx, int sy, int w, int h);

@@ -353,10 +353,10 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 		}
 		memset(&e->t_edge, 0, sizeof(e->t_edge));
 		if (has_edge) {
-			gfx_init_texture_rgba(&e->t_edge, tex_w, tex_h, (SDL_Color){0,0,0,0});
+			gfx_init_texture_rgba_ss(&e->t_edge, tex_w, tex_h, (SDL_Color){0,0,0,0}, gfx_get_render_scale());
 			gfx_render_text_edge_only(&e->t_edge, (float)pad_x, pad_y, glyph_bytes, &eff_ts);
 		}
-		gfx_init_texture_rgba(&e->t, tex_w, tex_h, (SDL_Color){0,0,0,0});
+		gfx_init_texture_rgba_ss(&e->t, tex_w, tex_h, (SDL_Color){0,0,0,0}, gfx_get_render_scale());
 		e->advance = ceilf(gfx_render_text_core_only(&e->t, (float)pad_x, pad_y, glyph_bytes, &eff_ts));
 		e->pad = pad;
 		e->height = height;
@@ -375,10 +375,10 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 	} else {
 		memset(&ch->t_edge, 0, sizeof(ch->t_edge));
 		if (has_edge) {
-			gfx_init_texture_rgba(&ch->t_edge, tex_w, tex_h, (SDL_Color){0,0,0,0});
+			gfx_init_texture_rgba_ss(&ch->t_edge, tex_w, tex_h, (SDL_Color){0,0,0,0}, gfx_get_render_scale());
 			gfx_render_text_edge_only(&ch->t_edge, (float)pad_x, pad_y, glyph_bytes, &eff_ts);
 		}
-		gfx_init_texture_rgba(&ch->t, tex_w, tex_h, (SDL_Color){0,0,0,0});
+		gfx_init_texture_rgba_ss(&ch->t, tex_w, tex_h, (SDL_Color){0,0,0,0}, gfx_get_render_scale());
 		ch->advance = ceilf(gfx_render_text_core_only(&ch->t, (float)pad_x, pad_y, glyph_bytes, &eff_ts));
 		ch->pad = pad;
 		ch->cache_idx = -1;

@@ -106,6 +106,8 @@ static void sact_on_gl_reset(void *user)
 	if (sprites[-1]) {
 		Texture *ms = gfx_main_surface();
 		sprites[-1]->texture = *ms;
+		sprites[-1]->rect.w = TEX_LW(ms);
+		sprites[-1]->rect.h = TEX_LH(ms);
 		gfx_remap_texture(&sprites[-1]->text.texture);
 		sprite_dirty(sprites[-1]);
 	}
@@ -148,7 +150,7 @@ int sact_init(possibly_unused int cg_cache_size, enum sprite_engine_type engine)
 
 	// create sprite for main_surface
 	Texture *t = gfx_main_surface();
-	struct sact_sprite *sp = sact_create_sprite(0, t->w, t->h, 0, 0, 0, 255);
+	struct sact_sprite *sp = sact_create_sprite(0, TEX_LW(t), TEX_LH(t), 0, 0, 0, 255);
 	sp->texture = *t; // XXX: textures normally shouldn't be copied like this...
 	sprite_set_show(sp, false);
 
@@ -298,7 +300,7 @@ void sact_QuakeScreen(int amp_x, int amp_y, int time, int key)
 		int delta_x = ax ? (int)((rand() % ax - ax/2) * rate) : 0;
 		int delta_y = ay ? (int)((rand() % ay - ay/2) * rate) : 0;
 		gfx_clear();
-		gfx_copy(dst, delta_x, delta_y, &tex, 0, 0, dst->w, dst->h);
+		gfx_copy(dst, delta_x, delta_y, &tex, 0, 0, TEX_LW(dst), TEX_LH(dst));
 		gfx_swap();
 		SDL_Delay(16);
 	}

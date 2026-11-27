@@ -204,7 +204,7 @@ void sprite_init_chipmunk(void)
 static void sprite_render_tex(struct sact_sprite *sp, struct texture *t)
 {
 	gfx_remap_texture(t);
-	if (!t || !t->handle || t->w <= 0 || t->h <= 0)
+	if (!t || !t->handle || TEX_LW(t) <= 0 || TEX_LH(t) <= 0)
 		return;
 
 	struct sprite_render_data rd = {
@@ -216,16 +216,16 @@ static void sprite_render_tex(struct sact_sprite *sp, struct texture *t)
 			&& (sp->surface_area.w > 0 || sp->surface_area.h > 0)) {
 		int cx0 = max(0, sp->surface_area.x);
 		int cy0 = max(0, sp->surface_area.y);
-		int cx1 = min(t->w, sp->surface_area.x + sp->surface_area.w);
-		int cy1 = min(t->h, sp->surface_area.y + sp->surface_area.h);
+		int cx1 = min(TEX_LW(t), sp->surface_area.x + sp->surface_area.w);
+		int cy1 = min(TEX_LH(t), sp->surface_area.y + sp->surface_area.h);
 		if (cx1 <= cx0 || cy1 <= cy0)
 			return;
 		float cw = (float)(cx1 - cx0);
 		float ch = (float)(cy1 - cy0);
-		rd.uv_rect[0] = (float)cx0 / (float)t->w;
-		rd.uv_rect[1] = (float)cy0 / (float)t->h;
-		rd.uv_rect[2] = cw / (float)t->w;
-		rd.uv_rect[3] = ch / (float)t->h;
+		rd.uv_rect[0] = (float)cx0 / (float)TEX_LW(t);
+		rd.uv_rect[1] = (float)cy0 / (float)TEX_LH(t);
+		rd.uv_rect[2] = cw / (float)TEX_LW(t);
+		rd.uv_rect[3] = ch / (float)TEX_LH(t);
 		mat4 world_transform = WORLD_TRANSFORM(cw, ch,
 			sp->rect.x + cx0 - sp->surface_area.x,
 			sp->rect.y + cy0 - sp->surface_area.y);
@@ -492,7 +492,9 @@ void sprite_set_text_pos(struct sact_sprite *sp, int x, int y)
 void sprite_text_draw(struct sact_sprite *sp, struct string *text, struct text_style *ts)
 {
 	if (!sp->text.texture.handle) {
-		gfx_init_texture_rgba(&sp->text.texture, sp->rect.w, sp->rect.h, COLOR(0, 0, 0, 0));
+		// runtime text: supersampled for HiDPI (sp->rect stays logical)
+		gfx_init_texture_rgba_ss(&sp->text.texture, sp->rect.w, sp->rect.h, COLOR(0, 0, 0, 0),
+				gfx_get_render_scale());
 	}
 
 	ts->font_spacing = sp->text.char_space;
@@ -529,9 +531,10 @@ void sprite_text_copy(struct sact_sprite *dsp, struct sact_sprite *ssp)
 	sprite_text_clear(dsp);
 	if (ssp->text.texture.handle) {
 		SDL_Color c = { 0, 0, 0, 0 };
-		gfx_init_texture_rgba(&dsp->text.texture, dsp->rect.w, dsp->rect.h, c);
-		gfx_copy(&dsp->text.texture, 0, 0, &ssp->text.texture, 0, 0, ssp->text.texture.w, ssp->text.texture.h);
-		gfx_copy_amap(&dsp->text.texture, 0, 0, &ssp->text.texture, 0, 0, ssp->text.texture.w, ssp->text.texture.h);
+		gfx_init_texture_rgba_ss(&dsp->text.texture, dsp->rect.w, dsp->rect.h, c, gfx_get_render_scale());
+		int w = TEX_LW(&ssp->text.texture), h = TEX_LH(&ssp->text.texture);
+		gfx_copy(&dsp->text.texture, 0, 0, &ssp->text.texture, 0, 0, w, h);
+		gfx_copy_amap(&dsp->text.texture, 0, 0, &ssp->text.texture, 0, 0, w, h);
 	}
 	dsp->text.home = ssp->text.home;
 	dsp->text.pos = ssp->text.pos;

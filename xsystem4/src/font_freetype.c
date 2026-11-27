@@ -38,7 +38,7 @@
 struct font_ft {
 	struct font super;
 	FT_Face font;
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 	struct font_ft *fallback;
 #endif
 	unsigned current_size;
@@ -118,16 +118,22 @@ static float ft_font_get_actual_size(struct font *_, float size)
 
 // Convert a glyph rendered by FreeType to a block-sized texture.
 // Block size is size x 1.5*size (full-width) or size/2 x 1.5*size (half-width)
-static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int bitmap_left, int bitmap_top, int size, bool half_width)
+//
+// `size` is the logical font size; the bitmap was rasterized at size * ss
+// (see gfx_get_render_scale). The block and border are laid out in logical
+// pixels and stored at ss x the resolution, so the returned rectangle (and
+// every metric derived from it) is identical to an ss = 1 rendering.
+static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int bitmap_left, int bitmap_top, int size, bool half_width, int ss)
 {
-	// calculate block size and offsets
-	int block_width = max(half_width ? size/2 : size, max(0, bitmap_left) + (int)glyph->width);
+	// calculate block size (logical) and offsets (physical)
+	int ink_w = (max(0, bitmap_left) + (int)glyph->width + ss - 1) / ss;
+	int block_width = max(half_width ? size/2 : size, ink_w);
 	int block_height = max(1, size + size/2);
 	block_width = max(1, block_width);
-	int width = block_width + GLYPH_BORDER_SIZE*2;
-	int height = block_height + GLYPH_BORDER_SIZE*2;
-	int off_x = max(0, bitmap_left) + GLYPH_BORDER_SIZE;
-	int off_y = max(0, size - bitmap_top) + GLYPH_BORDER_SIZE;
+	int width = (block_width + GLYPH_BORDER_SIZE*2) * ss;
+	int height = (block_height + GLYPH_BORDER_SIZE*2) * ss;
+	int off_x = max(0, bitmap_left) + GLYPH_BORDER_SIZE * ss;
+	int off_y = max(0, size * ss - bitmap_top) + GLYPH_BORDER_SIZE * ss;
 	uint8_t *bitmap = xcalloc(1, (size_t)width * height);
 
 	// Expand the glyph bitmap to block size using abs(pitch) row stride
@@ -145,6 +151,7 @@ static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int bitmap_l
 
 	// create texture from block-size bitmap
 	gfx_init_texture_rmap(dst, width, height, bitmap);
+	dst->ss = ss;
 	free(bitmap);
 
 	return (Rectangle) {
@@ -165,7 +172,7 @@ static void ft_font_set_size(struct font_ft *font, unsigned size)
 
 static struct font_ft *ft_font_for_char(struct font_ft *font, uint32_t code)
 {
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 	if (font->fallback && !FT_Get_Char_Index(font->font, code)
 			&& FT_Get_Char_Index(font->fallback->font, code))
 		return font->fallback;
@@ -180,26 +187,30 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 	// render bitmap
 	bool half_width = is_half_width(code);
 	struct font_ft *font = ft_font_for_char((struct font_ft*)size->font, code);
-	ft_font_set_size(font, size->size);
+	// Rasterize at the supersampled size; every raster-pixel quantity below
+	// (cell width, emboldening strength) scales with it.
+	int ss = gfx_get_render_scale();
+	unsigned px = (unsigned)size->size * ss;
+	ft_font_set_size(font, px);
 	if (FT_Load_Char(font->font, code, FT_LOAD_RENDER)) {
 		WARNING("Failed to load glyph for codepoint 0x%x", code);
 		return false;
 	}
 	if (half_width && size->size >= 4) {
-		int cell_w = size->size / 2;
+		int cell_w = (int)px / 2;
 		float adv_px = font->font->glyph->advance.x / 64.0f;
 		if (cell_w > 0 && adv_px > (float)cell_w + 0.5f) {
-			unsigned x_ppem = (unsigned)floorf((float)size->size * (float)cell_w / adv_px);
+			unsigned x_ppem = (unsigned)floorf((float)px * (float)cell_w / adv_px);
 			if (x_ppem < 1)
 				x_ppem = 1;
-			if (!FT_Set_Pixel_Sizes(font->font, x_ppem, size->size)) {
+			if (!FT_Set_Pixel_Sizes(font->font, x_ppem, px)) {
 				font->current_size = 0;
 				FT_Load_Char(font->font, code, FT_LOAD_RENDER);
 			}
 		}
 	}
 	if (weight != FONT_WEIGHT_NORMAL) {
-		int bold_weight = weight == FONT_WEIGHT_HEAVY ? 128 : 64;
+		int bold_weight = (weight == FONT_WEIGHT_HEAVY ? 128 : 64) * ss;
 		FT_GlyphSlot_Own_Bitmap(font->font->glyph);
 		FT_Bitmap_Embolden(ft_lib, &font->font->glyph->bitmap, bold_weight, 0);
 	}
@@ -208,7 +219,7 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 	FT_Bitmap *bitmap = &font->font->glyph->bitmap;
 	if (bitmap->pixel_mode == FT_PIXEL_MODE_GRAY) {
 		glyph->rect = init_glyph_texture(t, bitmap, font->font->glyph->bitmap_left,
-				font->font->glyph->bitmap_top, size->size, half_width);
+				font->font->glyph->bitmap_top, size->size, half_width, ss);
 	} else if (bitmap->pixel_mode == FT_PIXEL_MODE_MONO) {
 		FT_Bitmap tmp;
 		FT_Bitmap_New(&tmp);
@@ -231,7 +242,7 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 			}
 		}
 		glyph->rect = init_glyph_texture(t, &tmp, font->font->glyph->bitmap_left,
-				font->font->glyph->bitmap_top, size->size, half_width);
+				font->font->glyph->bitmap_top, size->size, half_width, ss);
 		FT_Bitmap_Done(ft_lib, &tmp);
 	} else {
 		WARNING("Font returned glyph with unsupported pixel mode");
@@ -354,7 +365,7 @@ static void select_gbk_ttc_face(const char *path, const FT_Byte *mem, FT_Long me
 	}
 }
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 // Replaces *face_io with the face in a font collection whose PostScript name
 // is ps_name. Returns false if the collection has no such face.
 static bool select_named_ttc_face(const char *path, const char *ps_name, FT_Face *face_io)
@@ -382,7 +393,9 @@ void ft_font_set_fallback(struct font *font, struct font *fallback)
 {
 	((struct font_ft*)font)->fallback = (struct font_ft*)fallback;
 }
+#endif
 
+#ifdef ALICEHUB_IOS
 void ft_font_free(struct font *base)
 {
 	if (!base)
@@ -405,7 +418,7 @@ void ft_font_fini(void)
 
 static struct font *load_font_file(const char *path, const char *ps_name)
 {
-#ifndef ALICEHUB_IOS
+#if !defined(ALICEHUB_IOS) && !defined(ALICEHUB_MACOS)
 	(void)ps_name;
 #endif
 	if (path[0] == '/' && !file_exists(path))
@@ -459,7 +472,7 @@ static struct font *load_font_file(const char *path, const char *ps_name)
 		free(font);
 		return NULL;
 	}
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 	if (ps_name) {
 		if (!select_named_ttc_face(path, ps_name, &font->font)) {
 			FT_Done_Face(font->font);
@@ -494,7 +507,7 @@ struct font *ft_font_load(const char *path)
 {
 	if (!path || !path[0])
 		return NULL;
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 	const char *sep = strrchr(path, '#');
 	if (!sep || sep == path || !sep[1] || file_exists(path))
 		return load_font_file(path, NULL);

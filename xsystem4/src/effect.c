@@ -84,6 +84,7 @@ struct effect_shader {
 	GLint old;
 	GLint resolution;
 	GLint progress;
+	GLint frag_scale;
 	const char *f_path;
 };
 
@@ -91,6 +92,7 @@ struct effect_data {
 	Texture *old;
 	Texture *new;
 	float progress;
+	int frag_scale;
 };
 
 static struct {
@@ -112,6 +114,8 @@ static void prepare_effect_shader(struct gfx_render_job *job, void *data)
 
 	glUniform2f(s->resolution, config.view_width, config.view_height);
 	glUniform1f(s->progress, d->progress);
+	// gl_FragCoord is in physical pixels; shaders that use it divide by this
+	glUniform1f(s->frag_scale, d->frag_scale > 0 ? (float)d->frag_scale : 1.0f);
 }
 
 static void load_effect_shader(struct effect_shader *s)
@@ -120,6 +124,7 @@ static void load_effect_shader(struct effect_shader *s)
 	s->old = glGetUniformLocation(s->s.program, "old");
 	s->resolution = glGetUniformLocation(s->s.program, "resolution");
 	s->progress = glGetUniformLocation(s->s.program, "progress");
+	s->frag_scale = glGetUniformLocation(s->s.program, "frag_scale");
 	s->s.prepare = prepare_effect_shader;
 }
 
@@ -132,8 +137,8 @@ static void render_effect_shader(struct effect_shader *shader, Texture *dst, Tex
 		return;
 	if (!shader->s.program)
 		load_effect_shader(shader);
-	struct effect_data data = { .old = old, .new = new, .progress = progress };
-	mat4 world_transform = WORLD_TRANSFORM(new->w, new->h, 0, 0);
+	struct effect_data data = { .old = old, .new = new, .progress = progress, .frag_scale = TEX_SS(dst) };
+	mat4 world_transform = WORLD_TRANSFORM(TEX_LW(new), TEX_LH(new), 0, 0);
 	mat4 wv_transform = WV_TRANSFORM(config.view_width, config.view_height);
 	struct gfx_render_job job = {
 		.shader = &shader->s,
@@ -189,67 +194,67 @@ static struct effect_shader *effect_shaders[NR_EFFECTS] = {
 
 static void effect_fadeout(Texture *dst, Texture *old, Texture *new, float rate)
 {
-	gfx_copy_bright(dst, 0, 0, old, 0, 0, old->w, old->h, (1.0f - rate) * 255);
+	gfx_copy_bright(dst, 0, 0, old, 0, 0, TEX_LW(old), TEX_LH(old), (1.0f - rate) * 255);
 }
 
 static void effect_fadein(Texture *dst, Texture *old, Texture *new, float rate)
 {
-	gfx_copy_bright(dst, 0, 0, new, 0, 0, new->w, new->h, rate * 255);
+	gfx_copy_bright(dst, 0, 0, new, 0, 0, TEX_LW(new), TEX_LH(new), rate * 255);
 }
 
 static void effect_whiteout(Texture *dst, Texture *old, Texture *new, float rate)
 {
-	gfx_fill(dst, 0, 0, dst->w, dst->h, 255, 255, 255);
-	gfx_blend(dst, 0, 0, old, 0, 0, dst->w, dst->h, (1.0f - rate) * 255);
+	gfx_fill(dst, 0, 0, TEX_LW(dst), TEX_LH(dst), 255, 255, 255);
+	gfx_blend(dst, 0, 0, old, 0, 0, TEX_LW(dst), TEX_LH(dst), (1.0f - rate) * 255);
 }
 
 static void effect_whitein(Texture *dst, Texture *old, Texture *new, float rate)
 {
-	gfx_fill(dst, 0, 0, dst->w, dst->h, 255, 255, 255);
-	gfx_blend(dst, 0, 0, new, 0, 0, dst->w, dst->h, rate * 255);
+	gfx_fill(dst, 0, 0, TEX_LW(dst), TEX_LH(dst), 255, 255, 255);
+	gfx_blend(dst, 0, 0, new, 0, 0, TEX_LW(dst), TEX_LH(dst), rate * 255);
 }
 
 static void effect_rotate_out(Texture *dst, Texture *old, Texture *new, float rate)
 {
-	gfx_fill(dst, 0, 0, dst->w, dst->h, 0, 0, 0);
-	gfx_copy_rot_zoom(dst, old, 0, 0, old->w, old->h, rate * 360, 1.f - rate);
+	gfx_fill(dst, 0, 0, TEX_LW(dst), TEX_LH(dst), 0, 0, 0);
+	gfx_copy_rot_zoom(dst, old, 0, 0, TEX_LW(old), TEX_LH(old), rate * 360, 1.f - rate);
 }
 
 static void effect_zoom_lr(Texture *dst, Texture *old, Texture *new, float rate)
 {
-	unsigned x_pos = roundf(dst->w * rate);
-	gfx_copy_stretch(dst, x_pos, 0, dst->w-x_pos, dst->h, old, 0, 0, old->w, old->h);
-	gfx_copy_stretch(dst, 0, 0, x_pos, dst->h, new, 0, 0, new->w, new->h);
+	unsigned x_pos = roundf(TEX_LW(dst) * rate);
+	gfx_copy_stretch(dst, x_pos, 0, TEX_LW(dst)-x_pos, TEX_LH(dst), old, 0, 0, TEX_LW(old), TEX_LH(old));
+	gfx_copy_stretch(dst, 0, 0, x_pos, TEX_LH(dst), new, 0, 0, TEX_LW(new), TEX_LH(new));
 }
 
 static void effect_zoom_rl(Texture *dst, Texture *old, Texture *new, float rate)
 {
-	unsigned x_pos = dst->w - roundf(dst->w * rate);
-	gfx_copy_stretch(dst, x_pos, 0, dst->w-x_pos, dst->h, new, 0, 0, new->w, new->h);
-	gfx_copy_stretch(dst, 0, 0, x_pos, dst->h, old, 0, 0, old->w, old->h);
+	unsigned x_pos = TEX_LW(dst) - roundf(TEX_LW(dst) * rate);
+	gfx_copy_stretch(dst, x_pos, 0, TEX_LW(dst)-x_pos, TEX_LH(dst), new, 0, 0, TEX_LW(new), TEX_LH(new));
+	gfx_copy_stretch(dst, 0, 0, x_pos, TEX_LH(dst), old, 0, 0, TEX_LW(old), TEX_LH(old));
 }
 
 static void effect_oscillate(Texture *dst, Texture *old, Texture *new, float rate)
 {
-	int delta_x = (rand() % (dst->w / 10) - (dst->w / 20)) * (1.0f - rate);
-	int delta_y = (rand() % (dst->h / 10) - (dst->h / 20)) * (1.0f - rate);;
+	int delta_x = (rand() % (TEX_LW(dst) / 10) - (TEX_LW(dst) / 20)) * (1.0f - rate);
+	int delta_y = (rand() % (TEX_LH(dst) / 10) - (TEX_LH(dst) / 20)) * (1.0f - rate);;
 
-	gfx_copy(dst, 0, 0, old, 0, 0, dst->w, dst->h);
-	gfx_copy(dst, delta_x, delta_y, new, 0, 0, dst->w, dst->h);
+	gfx_copy(dst, 0, 0, old, 0, 0, TEX_LW(dst), TEX_LH(dst));
+	gfx_copy(dst, delta_x, delta_y, new, 0, 0, TEX_LW(dst), TEX_LH(dst));
 }
 
 static void effect_tv_switch(Texture *dst, Texture *src, float rate)
 {
-	gfx_fill(dst, 0, 0, dst->w, dst->h, 0, 0, 0);
+	gfx_fill(dst, 0, 0, TEX_LW(dst), TEX_LH(dst), 0, 0, 0);
 	if (rate < 0.5f) {
-		int h = max(1, (int)(dst->h * (1.0f - rate * 2.0f)));
-		gfx_copy_stretch(dst, 0, dst->h * rate, dst->w, h,
-				 src, 0, 0, src->w, src->h);
+		int h = max(1, (int)(TEX_LH(dst) * (1.0f - rate * 2.0f)));
+		gfx_copy_stretch(dst, 0, TEX_LH(dst) * rate, TEX_LW(dst), h,
+				 src, 0, 0, TEX_LW(src), TEX_LH(src));
 	} else {
 		rate -= 0.5f;
-		int w = dst->w * (1.0f - rate * 2.0f);
-		gfx_copy_stretch(dst, dst->w * rate, dst->h / 2, w, 1,
-				 src, 0, 0, src->w, src->h);
+		int w = TEX_LW(dst) * (1.0f - rate * 2.0f);
+		gfx_copy_stretch(dst, TEX_LW(dst) * rate, TEX_LH(dst) / 2, w, 1,
+				 src, 0, 0, TEX_LW(src), TEX_LH(src));
 	}
 }
 
@@ -266,14 +271,14 @@ static void effect_tv_switch_on(Texture *dst, Texture *old, Texture *new, float 
 static void effect_zoom_in_crossfade(Texture *dst, Texture *old, Texture *new, float rate)
 {
 	float scale = 1.0f + powf(rate, 4.0f) * 16.0f;
-	int w = roundf(dst->w * scale);
-	int h = roundf(dst->h * scale);
-	int x = -((w - dst->w)/2);
-	int y = -((h - dst->h)/2);
+	int w = roundf(TEX_LW(dst) * scale);
+	int h = roundf(TEX_LH(dst) * scale);
+	int x = -((w - TEX_LW(dst))/2);
+	int y = -((h - TEX_LH(dst))/2);
 	int a = (1.0f - rate) * 255;
 
-	gfx_copy(dst, 0, 0, new, 0, 0, dst->w, dst->h);
-	gfx_copy_stretch_blend(dst, x, y, w, h, old, 0, 0, dst->w, dst->h, a);
+	gfx_copy(dst, 0, 0, new, 0, 0, TEX_LW(dst), TEX_LH(dst));
+	gfx_copy_stretch_blend(dst, x, y, w, h, old, 0, 0, TEX_LW(dst), TEX_LH(dst), a);
 }
 
 typedef void (*effect_fun)(Texture *dst, Texture *old, Texture *new, float rate);

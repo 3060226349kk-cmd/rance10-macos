@@ -282,7 +282,7 @@ static void parts_render_texture_deform(struct texture *texture, mat4 mw_transfo
 
 	mat4 sub_mw;
 	vec4 uv_rect;
-	if (!crop_quad_transform(mw_transform, texture->w, texture->h, rect, sub_mw, uv_rect))
+	if (!crop_quad_transform(mw_transform, TEX_LW(texture), TEX_LH(texture), rect, sub_mw, uv_rect))
 		return;
 	apply_sprite_deform_uv(sprite_deform, uv_rect);
 
@@ -431,7 +431,7 @@ static void parts_render_text(struct parts *parts, struct parts_text *t,
 				}
 				int draw_x = x - ch->pad.x;
 				int draw_y = y - ch->pad.y;
-				Rectangle r = { 0, 0, tex->w, tex->h };
+				Rectangle r = { 0, 0, TEX_LW(tex), TEX_LH(tex) };
 				if (message) {
 					Rectangle a = message->text_area;
 					if (a.h > 0 && parts_get_modifier_font_scale() > 100) {
@@ -445,13 +445,13 @@ static void parts_render_text(struct parts *parts, struct parts_text *t,
 						int ax0 = a.x - ch->pad.x;
 						int ax1 = a.x + a.w + ch->pad.x;
 						r.x = max(0, ax0 - draw_x);
-						r.w = min(tex->w, ax1 - draw_x) - r.x;
+						r.w = min(TEX_LW(tex), ax1 - draw_x) - r.x;
 					}
 					if (a.h > 0) {
 						int ay0 = a.y - ch->pad.y;
 						int ay1 = a.y + a.h + ch->pad.y;
 						r.y = max(0, ay0 - draw_y);
-						r.h = min(tex->h, ay1 - draw_y) - r.y;
+						r.h = min(TEX_LH(tex), ay1 - draw_y) - r.y;
 					}
 				}
 				if (alpha > 0 && r.w > 0 && r.h > 0) {
@@ -459,8 +459,8 @@ static void parts_render_text(struct parts *parts, struct parts_text *t,
 					for (int row = 0; row < 4; row++) {
 						float b0 = base[0][row];
 						float b1 = base[1][row];
-						mw_transform[0][row] = tex->w * b0;
-						mw_transform[1][row] = tex->h * b1;
+						mw_transform[0][row] = TEX_LW(tex) * b0;
+						mw_transform[1][row] = TEX_LH(tex) * b1;
 						mw_transform[2][row] = base[2][row];
 						mw_transform[3][row] = base[3][row] + draw_x * b0 + draw_y * b1;
 					}
@@ -484,7 +484,7 @@ static void parts_render_cg(struct parts *parts, struct parts_common *common)
 
 	Rectangle r = common->surface_area;
 	if (!r.w && !r.h) {
-		r = (Rectangle) { 0, 0, common->texture.w, common->texture.h };
+		r = (Rectangle) { 0, 0, TEX_LW(&common->texture), TEX_LH(&common->texture) };
 	}
 
 	vec3 add_color;
@@ -533,10 +533,10 @@ static void render_emitter_particle_cb(const struct flat_emitter_particle *p,
 	// clip_z stays at the near plane.
 	glm_mat4_mul(d->transform, m, m);
 	m[0][2] = m[1][2] = m[2][2] = m[3][2] = 0.0f;
-	glm_scale(m, (vec3){ tex->w, tex->h, 1.0f });
+	glm_scale(m, (vec3){ TEX_LW(tex), TEX_LH(tex), 1.0f });
 
 	float blend_rate = d->parent_alpha * p->fade_alpha;
-	Rectangle rect = { 0, 0, tex->w, tex->h };
+	Rectangle rect = { 0, 0, TEX_LW(tex), TEX_LH(tex) };
 	parts_render_texture(tex, m, &rect, blend_rate,
 			d->add_color, d->mul_color, d->draw_filter, d->alpha_clipper);
 }
@@ -698,8 +698,8 @@ static void render_flat_cg(struct parts *parts, Texture *tex,
 	glm_mat4_copy(ctx->matrix, render_m);
 	// uk2 is the texture anchor in the 1..9 grid, independent of explicit origin.
 	if (key->uk2 >= 1 && key->uk2 <= 9) {
-		int width = key->area_width > 0 ? key->area_width : tex->w;
-		int height = key->area_height > 0 ? key->area_height : tex->h;
+		int width = key->area_width > 0 ? key->area_width : TEX_LW(tex);
+		int height = key->area_height > 0 ? key->area_height : TEX_LH(tex);
 		int anchor = key->uk2 - 1;
 		glm_translate(render_m, (vec3){-(anchor % 3) * width / 2.0f,
 				-(anchor / 3) * height / 2.0f, 0});
@@ -711,13 +711,13 @@ static void render_flat_cg(struct parts *parts, Texture *tex,
 	// should not shift the on-screen position. This translation cancels
 	// the offset that the sub-rect's top-left would otherwise introduce.
 	glm_translate(render_m, (vec3){ -(float)key->area_x, -(float)key->area_y, 0.0f });
-	glm_scale(render_m, (vec3){ tex->w, tex->h, 1.0f });
+	glm_scale(render_m, (vec3){ TEX_LW(tex), TEX_LH(tex), 1.0f });
 
 	Rectangle rect;
 	if (key->area_width && key->area_height) {
 		rect = (Rectangle){ key->area_x, key->area_y, key->area_width, key->area_height };
 	} else {
-		rect = (Rectangle){ 0, 0, tex->w, tex->h };
+		rect = (Rectangle){ 0, 0, TEX_LW(tex), TEX_LH(tex) };
 	}
 
 	parts_render_texture(tex, render_m, &rect, ctx->alpha, ctx->add_color, ctx->mul_color,
@@ -862,8 +862,8 @@ static void parts_render_3dlayer(struct parts *parts, struct parts_3dlayer *l)
 	// refresh the parts_common's view of it each frame, and apply the
 	// viewport offset set on the backing sprite via RE_set_viewport.
 	l->common.texture = *tex;
-	l->common.w = tex->w;
-	l->common.h = tex->h;
+	l->common.w = TEX_LW(tex);
+	l->common.h = TEX_LH(tex);
 	struct parts_common common = l->common;
 	common.origin_offset.x += sp->rect.x;
 	common.origin_offset.y += sp->rect.y;
@@ -895,7 +895,7 @@ static void parts_render_flash_shape(struct parts *parts, struct parts_flash *f,
 		twips_to_float(tag->bounds.y_max - tag->bounds.y_min),
 		1.0});
 
-	Rectangle r = { 0, 0, src->w, src->h };
+	Rectangle r = { 0, 0, TEX_LW(src), TEX_LH(src) };
 
 	float blend_rate = (parts->global.alpha / 255.0f) * fixed16_to_float(obj->color_transform.mult_terms[3]);
 	vec3 add_color = {
@@ -1109,7 +1109,7 @@ bool parts_sprite_is_fullscreen_opaque(struct sprite *sp)
 				continue;
 			}
 			Texture *tex = &f->textures[lib_idx];
-			if (!tex->handle || !tex->opaque || tex->w <= 0 || tex->h <= 0)
+			if (!tex->handle || !tex->opaque || TEX_LW(tex) <= 0 || TEX_LH(tex) <= 0)
 				continue;
 
 			mat4 layer_m, render_m;
@@ -1118,12 +1118,12 @@ bool parts_sprite_is_fullscreen_opaque(struct sprite *sp)
 			glm_mat4_mul(root_m, layer_m, render_m);
 			if (key->uk2 >= 1 && key->uk2 <= 9) {
 				int anchor = key->uk2 - 1;
-				glm_translate(render_m, (vec3){ -(anchor % 3) * tex->w / 2.0f,
-						-(anchor / 3) * tex->h / 2.0f, 0 });
+				glm_translate(render_m, (vec3){ -(anchor % 3) * TEX_LW(tex) / 2.0f,
+						-(anchor / 3) * TEX_LH(tex) / 2.0f, 0 });
 			}
 			render_m[0][2] = render_m[1][2] = render_m[2][2] = render_m[3][2] = 0.0f;
 			glm_translate(render_m, (vec3){ -(float)key->area_x, -(float)key->area_y, 0.0f });
-			glm_scale(render_m, (vec3){ tex->w, tex->h, 1.0f });
+			glm_scale(render_m, (vec3){ TEX_LW(tex), TEX_LH(tex), 1.0f });
 			if (render_m[0][1] == 0.0f && render_m[1][0] == 0.0f &&
 					render_m[0][0] >= (float)config.view_width &&
 					render_m[1][1] >= (float)config.view_height &&

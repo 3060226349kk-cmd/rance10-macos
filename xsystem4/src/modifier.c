@@ -788,7 +788,7 @@ static void persist_modifier_config_from_native(int lock_mask)
 
 #endif
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(MODIFIER_STANDALONE_TEST) || defined(MODIFIER_OFFLINE_ONLY)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(MODIFIER_STANDALONE_TEST) || defined(MODIFIER_OFFLINE_ONLY)
 
 static int32_t gs_get_field_int(struct gsave *gs, int32_t rec_idx, const char *name1, const char *name2, int32_t def_val)
 {
@@ -9042,7 +9042,7 @@ void modifier_on_frame(void)
 }
 
 /* Native runtime UI entry points. */
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__)
 
 static void set_game_lock_mask(bool *init_flag, int *target, int mask)
 {
@@ -9065,7 +9065,7 @@ static int get_game_lock_mask(const int *target)
 #endif
 #endif
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(MODIFIER_OFFLINE_ONLY)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(MODIFIER_OFFLINE_ONLY)
 char *modifier_api_read_local_save_summary(const char *path)
 {
 	return path ? read_local_save_summary_str(path) : NULL;
@@ -9095,7 +9095,7 @@ bool modifier_api_write_global_save_mod(const char *global_path, const char *col
 }
 #endif
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__SWITCH__) && !defined(MODIFIER_OFFLINE_ONLY))
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || (defined(__SWITCH__) && !defined(MODIFIER_OFFLINE_ONLY))
 const char *modifier_api_current_game(void)
 {
 #ifdef __SWITCH__
@@ -9266,7 +9266,7 @@ int modifier_api_get_game_lock_mask(const char *game_id)
 	return mask;
 }
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 int modifier_api_read_streamer_mode(const char *config_path)
 {
 	return config_path ? read_game_config_streamer_mode(config_path) : -1;

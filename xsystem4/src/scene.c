@@ -104,7 +104,7 @@ void scene_render(void)
 		gfx_clear();
 		gfx_remap_texture(&wp);
 		if (wp.handle) {
-			Rectangle r = RECT(0, 0, wp.w, wp.h);
+			Rectangle r = RECT(0, 0, TEX_LW(&wp), TEX_LH(&wp));
 			gfx_render_texture(&wp, &r);
 		}
 		start_sp = TAILQ_FIRST(&sprite_list);
@@ -169,7 +169,8 @@ int scene_set_wp_texture(Texture *tex)
 		return 0;
 	}
 	gfx_init_texture_rgb(&wp, tex->w, tex->h, (SDL_Color){ 0, 0, 0, 255 });
-	gfx_copy(&wp, 0, 0, tex, 0, 0, tex->w, tex->h);
+	wp.ss = TEX_SS(tex);
+	gfx_copy(&wp, 0, 0, tex, 0, 0, TEX_LW(tex), TEX_LH(tex));
 
 	scene_dirty();
 	return 1;

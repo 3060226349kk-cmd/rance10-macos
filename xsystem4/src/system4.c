@@ -33,7 +33,7 @@
 #include <signal.h>
 #if !defined(__SWITCH__)
 #define HAVE_POSIX_CRASH_HANDLER
-#ifndef ALICEHUB_IOS
+#if !defined(ALICEHUB_IOS) && !defined(__APPLE__)
 #include <ucontext.h>
 #endif
 #include <dlfcn.h>
@@ -46,7 +46,7 @@
 #if defined(__ANDROID__) || defined(ALICEHUB_IOS)
 #include <pthread.h>
 #endif
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__)
 #include <setjmp.h>
 #endif
 #ifdef __SWITCH__
@@ -64,9 +64,11 @@
 #include "system4/utfsjis.h"
 
 #include "xsystem4.h"
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 #include "xsystem4_main.h"
 extern int optreset;
+#endif
+#ifdef ALICEHUB_IOS
 void asset_manager_fini(void);
 void audio_end_session(void);
 void vm_end_session(void);
@@ -1092,7 +1094,7 @@ static void write_crash_report(const char *kind, const char *msg, int sig,
 		cbuf_put_hex(crash_report_buf, cap, &off, si ? (uint64_t)(uintptr_t)si->si_addr : 0, 16);
 		cbuf_puts(crash_report_buf, cap, &off, "\n");
 
-#ifndef ALICEHUB_IOS
+#if !defined(ALICEHUB_IOS) && !defined(__APPLE__)
 		ucontext_t *uc = (ucontext_t *)ucontext_ptr;
 		if (uc) {
 #if defined(__aarch64__)
@@ -1305,7 +1307,7 @@ static void error_handler(const char *msg)
 	vm_format_stack_trace(dialog_msg + off, sizeof(dialog_msg) - off, false);
 	const char *no_box = getenv("XSYSTEM4_NO_ERROR_BOX");
 	bool show_box = !no_box || !*no_box || !strcmp(no_box, "0");
-#if !defined(__ANDROID__) && !defined(_WIN32) && !defined(ALICEHUB_IOS)
+#if !defined(__ANDROID__) && !defined(_WIN32) && !defined(ALICEHUB_IOS) && !defined(__APPLE__)
 	if (show_box) {
 		const char *disp = getenv("DISPLAY");
 		const char *wayland = getenv("WAYLAND_DISPLAY");
@@ -1428,7 +1430,7 @@ static void switch_startup_exit(int code)
 }
 #endif
 
-#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__)
 static int run_xsystem4(int argc, char *argv[])
 #else
 int main(int argc, char *argv[])
@@ -1740,5 +1742,12 @@ int xsystem4_main(int argc, char **argv)
 	sys_exit_handler = NULL;
 	ios_exit_target = NULL;
 	return ios_exit_code;
+}
+#elif defined(ALICEHUB_MACOS)
+int xsystem4_main(int argc, char **argv)
+{
+	optind = optreset = 1;
+	set_utf8_release(false);
+	return run_xsystem4(argc, argv);
 }
 #endif

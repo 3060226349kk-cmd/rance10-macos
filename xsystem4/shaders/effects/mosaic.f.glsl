@@ -18,6 +18,7 @@ uniform sampler2D tex;   // the new scene
 uniform sampler2D old;   // the old scene
 uniform vec2 resolution; // the screen resolution
 uniform float progress;  // effect progress (0..1)
+uniform float frag_scale; // physical pixels per logical pixel (supersampling)
 
 in vec2 tex_coord;
 out vec4 frag_color;
@@ -42,7 +43,7 @@ void main() {
 	// offset from screen to edge of grid (negative or zero)
 	vec2 grid_off = center - (chunks_per_quadrant * chunk_size);
 	// offset of pixel in chunk
-	vec2 chunk_off = mod(gl_FragCoord.xy - grid_off, chunk_size);
+	vec2 chunk_off = mod(gl_FragCoord.xy / max(frag_scale, 1.0) - grid_off, chunk_size);
 	// the chunk coordinate
 	vec2 chunk = tex_coord - vec2(chunk_off) / resolution;
 	// coordinate of chunk center

@@ -608,11 +608,35 @@ bool PE_AddOnlyAlphaTextToPartsConstructionProcess(int parts_no, int x, int y, s
 			PARTS_CP_ONLY_ALPHA_TEXT);
 }
 
+// Text is rendered at runtime, so a construction texture that will receive
+// text is created supersampled (sharp on HiDPI displays). Its logical size,
+// and therefore parts_set_dims() and every op, is unchanged.
+static int cproc_texture_scale(struct parts_construction_process *cproc)
+{
+	int ss = gfx_get_render_scale();
+	if (ss <= 1)
+		return 1;
+	struct parts_cp_op *op;
+	TAILQ_FOREACH(op, &cproc->ops, entry) {
+		switch (op->type) {
+		case PARTS_CP_DRAW_TEXT:
+		case PARTS_CP_COPY_TEXT:
+		case PARTS_CP_ALPHA_BLEND_TEXT:
+		case PARTS_CP_ONLY_ALPHA_TEXT:
+			return ss;
+		default:
+			break;
+		}
+	}
+	return 1;
+}
+
 static bool build_create(struct parts *parts, struct parts_construction_process *cproc,
 		struct parts_cp_create *op)
 {
 	gfx_delete_texture(&cproc->common.texture);
-	gfx_init_texture_rgba(&cproc->common.texture, op->w, op->h, (SDL_Color){0,0,0,255});
+	gfx_init_texture_rgba_ss(&cproc->common.texture, op->w, op->h, (SDL_Color){0,0,0,255},
+			cproc_texture_scale(cproc));
 	if (!cproc->common.texture.handle)
 		return false;
 	parts_set_dims(parts, &cproc->common, op->w, op->h);
@@ -623,7 +647,9 @@ static bool build_create_pixel_only(struct parts *parts, struct parts_constructi
 		struct parts_cp_create *op)
 {
 	gfx_delete_texture(&cproc->common.texture);
-	gfx_init_texture_rgb(&cproc->common.texture, op->w, op->h, (SDL_Color){0,0,0,255});
+	int ss = cproc_texture_scale(cproc);
+	gfx_init_texture_rgb(&cproc->common.texture, op->w * ss, op->h * ss, (SDL_Color){0,0,0,255});
+	cproc->common.texture.ss = ss;
 	if (!cproc->common.texture.handle)
 		return false;
 	parts_set_dims(parts, &cproc->common, op->w, op->h);
@@ -674,7 +700,21 @@ static bool build_cg(struct parts *parts, struct parts_construction_process *cpr
 	if (!cg)
 		return false;
 	gfx_delete_texture(&cproc->common.texture);
-	gfx_init_texture_with_cg(&cproc->common.texture, cg);
+	int ss = cproc_texture_scale(cproc);
+	if (ss > 1) {
+		// CG base with text on top: upscale the CG into a supersampled
+		// texture so the text drawn later keeps full resolution.
+		Texture base = {0};
+		gfx_init_texture_with_cg(&base, cg);
+		gfx_init_texture_rgba_ss(&cproc->common.texture, cg->metrics.w, cg->metrics.h,
+				(SDL_Color){0,0,0,0}, ss);
+		gfx_copy_with_alpha_map(&cproc->common.texture, 0, 0, &base, 0, 0,
+				cg->metrics.w, cg->metrics.h);
+		cproc->common.texture.opaque = base.opaque;
+		gfx_delete_texture(&base);
+	} else {
+		gfx_init_texture_with_cg(&cproc->common.texture, cg);
+	}
 	parts_set_dims(parts, &cproc->common, cg->metrics.w, cg->metrics.h);
 	cg_free(cg);
 	return true;
@@ -686,8 +726,8 @@ static bool build_fill(struct parts_construction_process *cproc, struct parts_cp
 		return false;
 	int x = op->full_size ? 0 : op->x;
 	int y = op->full_size ? 0 : op->y;
-	int w = op->full_size ? cproc->common.texture.w : op->w;
-	int h = op->full_size ? cproc->common.texture.h : op->h;
+	int w = op->full_size ? TEX_LW(&cproc->common.texture) : op->w;
+	int h = op->full_size ? TEX_LH(&cproc->common.texture) : op->h;
 	gfx_fill(&cproc->common.texture, x, y, w, h, op->r, op->g, op->b);
 	return true;
 }
@@ -698,8 +738,8 @@ static bool build_fill_alpha_color(struct parts_construction_process *cproc, str
 		return false;
 	int x = op->full_size ? 0 : op->x;
 	int y = op->full_size ? 0 : op->y;
-	int w = op->full_size ? cproc->common.texture.w : op->w;
-	int h = op->full_size ? cproc->common.texture.h : op->h;
+	int w = op->full_size ? TEX_LW(&cproc->common.texture) : op->w;
+	int h = op->full_size ? TEX_LH(&cproc->common.texture) : op->h;
 	gfx_fill_alpha_color(&cproc->common.texture, x, y, w, h, op->r, op->g, op->b, op->a);
 	return true;
 }
@@ -710,8 +750,8 @@ static bool build_fill_amap(struct parts_construction_process *cproc, struct par
 		return false;
 	int x = op->full_size ? 0 : op->x;
 	int y = op->full_size ? 0 : op->y;
-	int w = op->full_size ? cproc->common.texture.w : op->w;
-	int h = op->full_size ? cproc->common.texture.h : op->h;
+	int w = op->full_size ? TEX_LW(&cproc->common.texture) : op->w;
+	int h = op->full_size ? TEX_LH(&cproc->common.texture) : op->h;
 	gfx_fill_amap(&cproc->common.texture, x, y, w, h, op->a);
 	return true;
 }
@@ -722,8 +762,8 @@ static bool build_fill_with_alpha(struct parts_construction_process *cproc, stru
 		return false;
 	int x = op->full_size ? 0 : op->x;
 	int y = op->full_size ? 0 : op->y;
-	int w = op->full_size ? cproc->common.texture.w : op->w;
-	int h = op->full_size ? cproc->common.texture.h : op->h;
+	int w = op->full_size ? TEX_LW(&cproc->common.texture) : op->w;
+	int h = op->full_size ? TEX_LH(&cproc->common.texture) : op->h;
 	gfx_fill_with_alpha(&cproc->common.texture, x, y, w, h, op->r, op->g, op->b, op->a);
 	return true;
 }
@@ -734,8 +774,8 @@ static bool build_fill_gradation_horizon(struct parts_construction_process *cpro
 		return false;
 	int x = op->full_size ? 0 : op->x;
 	int y = op->full_size ? 0 : op->y;
-	int w = op->full_size ? cproc->common.texture.w : op->w;
-	int h = op->full_size ? cproc->common.texture.h : op->h;
+	int w = op->full_size ? TEX_LW(&cproc->common.texture) : op->w;
+	int h = op->full_size ? TEX_LH(&cproc->common.texture) : op->h;
 	if (w <= 0 || h <= 0)
 		return true;
 	SDL_Color *pixels = xmalloc((size_t)w * h * sizeof(*pixels));
@@ -762,8 +802,8 @@ static bool build_mul_amap_gradation(struct parts_construction_process *cproc, s
 		return false;
 	int x = op->full_size ? 0 : op->x;
 	int y = op->full_size ? 0 : op->y;
-	int w = op->full_size ? cproc->common.texture.w : op->w;
-	int h = op->full_size ? cproc->common.texture.h : op->h;
+	int w = op->full_size ? TEX_LW(&cproc->common.texture) : op->w;
+	int h = op->full_size ? TEX_LH(&cproc->common.texture) : op->h;
 	if (w <= 0 || h <= 0)
 		return true;
 	SDL_Color *pixels = xmalloc((size_t)w * h * sizeof(*pixels));
@@ -789,8 +829,8 @@ static bool build_draw_rect(struct parts_construction_process *cproc, struct par
 		return false;
 	int x = op->full_size ? 0 : op->x;
 	int y = op->full_size ? 0 : op->y;
-	int w = op->full_size ? cproc->common.texture.w : op->w;
-	int h = op->full_size ? cproc->common.texture.h : op->h;
+	int w = op->full_size ? TEX_LW(&cproc->common.texture) : op->w;
+	int h = op->full_size ? TEX_LH(&cproc->common.texture) : op->h;
 	int x2 = x + w - 1;
 	int y2 = y + h - 1;
 	gfx_draw_line(&cproc->common.texture, x, y, x2, y, op->r, op->g, op->b);
@@ -894,8 +934,8 @@ static bool build_draw_cut_cg(struct parts_construction_process *cproc, struct p
 	if (!src)
 		return false;
 
-	int sw = op->sw > 0 ? op->sw : src->w;
-	int sh = op->sh > 0 ? op->sh : src->h;
+	int sw = op->sw > 0 ? op->sw : TEX_LW(src);
+	int sh = op->sh > 0 ? op->sh : TEX_LH(src);
 	if (game_okusama && cmd->type == PARTS_CP_ALPHA_BLEND_CUT_CG)
 		gfx_copy_stretch_blend_straight_alpha(&cproc->common.texture, op->dx, op->dy, op->dw, op->dh,
 				src, op->sx, op->sy, sw, sh);
@@ -914,8 +954,8 @@ static bool build_copy_cut_cg(struct parts_construction_process *cproc, struct p
 	if (!src)
 		return false;
 
-	int sw = op->sw > 0 ? op->sw : src->w;
-	int sh = op->sh > 0 ? op->sh : src->h;
+	int sw = op->sw > 0 ? op->sw : TEX_LW(src);
+	int sh = op->sh > 0 ? op->sh : TEX_LH(src);
 	gfx_copy_stretch_with_alpha_map(&cproc->common.texture, op->dx, op->dy, op->dw, op->dh,
 			src, op->sx, op->sy, sw, sh);
 	return true;
@@ -930,8 +970,8 @@ static bool build_only_alpha_cut_cg(struct parts_construction_process *cproc, st
 	if (!src)
 		return false;
 
-	int sw = op->sw > 0 ? op->sw : src->w;
-	int sh = op->sh > 0 ? op->sh : src->h;
+	int sw = op->sw > 0 ? op->sw : TEX_LW(src);
+	int sh = op->sh > 0 ? op->sh : TEX_LH(src);
 	gfx_copy_stretch_amap(&cproc->common.texture, op->dx, op->dy, op->dw, op->dh,
 			src, op->sx, op->sy, sw, sh);
 	return true;
@@ -946,7 +986,7 @@ static bool build_blend_cg(struct parts_construction_process *cproc, struct part
 	if (!src)
 		return false;
 
-	gfx_blend_amap(&cproc->common.texture, op->x, op->y, src, 0, 0, src->w, src->h);
+	gfx_blend_amap(&cproc->common.texture, op->x, op->y, src, 0, 0, TEX_LW(src), TEX_LH(src));
 	return true;
 }
 
@@ -983,8 +1023,8 @@ static bool build_text(struct parts_construction_process *cproc, struct parts_cp
 	if (pct != 100 && style.size > 0.0f && op->text && op->text->size > 0) {
 		style = parts_get_effective_text_style_pct(&op->style, pct);
 		if (pct > 100) {
-			int avail_w = cproc->common.texture.w - op->x;
-			int avail_h = cproc->common.texture.h - op->y;
+			int avail_w = TEX_LW(&cproc->common.texture) - op->x;
+			int avail_h = TEX_LH(&cproc->common.texture) - op->y;
 			float orig_max_w = 0.0f;
 			float scaled_max_w = 0.0f;
 			int nr_lines = 0;
@@ -1090,15 +1130,15 @@ static bool build_gray_filter(struct parts_construction_process *cproc, struct p
 	int x = op->x, y = op->y, w = op->w, h = op->h;
 	if (op->full_size) {
 		x = 0; y = 0;
-		w = cproc->common.texture.w;
-		h = cproc->common.texture.h;
+		w = TEX_LW(&cproc->common.texture);
+		h = TEX_LH(&cproc->common.texture);
 	}
 	if (w <= 0 || h <= 0)
 		return true;
 
 	Texture source = {0};
-	gfx_init_texture_blank(&source, cproc->common.texture.w, cproc->common.texture.h);
-	gfx_copy_with_alpha_map(&source, 0, 0, &cproc->common.texture, 0, 0, source.w, source.h);
+	gfx_init_texture_blank_like(&source, &cproc->common.texture);
+	gfx_copy_with_alpha_map(&source, 0, 0, &cproc->common.texture, 0, 0, TEX_LW(&source), TEX_LH(&source));
 	gfx_copy_grayscale(&cproc->common.texture, x, y, &source, x, y, w, h);
 	gfx_delete_texture(&source);
 	return true;
@@ -1111,8 +1151,8 @@ static bool build_add_filter(struct parts_construction_process *cproc, struct pa
 	int x = op->x, y = op->y, w = op->w, h = op->h;
 	if (op->full_size) {
 		x = 0; y = 0;
-		w = cproc->common.texture.w;
-		h = cproc->common.texture.h;
+		w = TEX_LW(&cproc->common.texture);
+		h = TEX_LH(&cproc->common.texture);
 	}
 
 	gfx_fill_add(&cproc->common.texture, x, y, w, h, op->r, op->g, op->b);
@@ -1126,8 +1166,8 @@ static bool build_mul_filter(struct parts_construction_process *cproc, struct pa
 	int x = op->x, y = op->y, w = op->w, h = op->h;
 	if (op->full_size) {
 		x = 0; y = 0;
-		w = cproc->common.texture.w;
-		h = cproc->common.texture.h;
+		w = TEX_LW(&cproc->common.texture);
+		h = TEX_LH(&cproc->common.texture);
 	}
 
 	gfx_fill_multiply(&cproc->common.texture, x, y, w, h, op->r, op->g, op->b);
@@ -1141,8 +1181,8 @@ static bool build_blur_filter(struct parts_construction_process *cproc, struct p
 	int x = op->x, y = op->y, w = op->w, h = op->h;
 	if (op->full_size) {
 		x = 0; y = 0;
-		w = cproc->common.texture.w;
-		h = cproc->common.texture.h;
+		w = TEX_LW(&cproc->common.texture);
+		h = TEX_LH(&cproc->common.texture);
 	}
 	if (w <= 0 || h <= 0 || op->blur <= 0)
 		return true;
@@ -1153,8 +1193,8 @@ static bool build_blur_filter(struct parts_construction_process *cproc, struct p
 	// GLES drivers can turn Dohna Dohna's blurred dungeon background into
 	// black/streaky garbage. Keep an immutable source for the whole filter.
 	Texture source = {0};
-	gfx_init_texture_blank(&source, cproc->common.texture.w, cproc->common.texture.h);
-	gfx_copy_with_alpha_map(&source, 0, 0, &cproc->common.texture, 0, 0, source.w, source.h);
+	gfx_init_texture_blank_like(&source, &cproc->common.texture);
+	gfx_copy_with_alpha_map(&source, 0, 0, &cproc->common.texture, 0, 0, TEX_LW(&source), TEX_LH(&source));
 	if (vertical)
 		gfx_copy_height_blur(&cproc->common.texture, x, y, &source, x, y, w, h, op->blur);
 	else
@@ -1237,12 +1277,12 @@ static bool build_v14(struct parts_construction_process *cproc, struct parts_cp_
 	if (cmd == 132) {
 		int x = op->full_size ? 0 : op->dx;
 		int y = op->full_size ? 0 : op->dy;
-		int w = op->full_size ? dst->w : op->dw;
-		int h = op->full_size ? dst->h : op->dh;
+		int w = op->full_size ? TEX_LW(dst) : op->dw;
+		int h = op->full_size ? TEX_LH(dst) : op->dh;
 		if (w > 0 && h > 0) {
 			Texture source = {0};
-			gfx_init_texture_blank(&source, dst->w, dst->h);
-			gfx_copy_with_alpha_map(&source, 0, 0, dst, 0, 0, source.w, source.h);
+			gfx_init_texture_blank_like(&source, dst);
+			gfx_copy_with_alpha_map(&source, 0, 0, dst, 0, 0, TEX_LW(&source), TEX_LH(&source));
 			gfx_copy_color_reverse(dst, x, y, &source, x, y, w, h);
 			gfx_delete_texture(&source);
 		}
@@ -1251,15 +1291,15 @@ static bool build_v14(struct parts_construction_process *cproc, struct parts_cp_
 
 	if (cmd >= 128 && cmd <= 131) {
 		Texture *src = cproc_get_cached_texture(op->cg_name);
-		if (!src || src->w <= 0 || src->h <= 0)
+		if (!src || TEX_LW(src) <= 0 || TEX_LH(src) <= 0)
 			return true;
 		int sx = max(0, op->sx), sy = max(0, op->sy);
-		int sw = op->sw > 0 ? min(op->sw, src->w - sx) : (src->w - sx);
-		int sh = op->sh > 0 ? min(op->sh, src->h - sy) : (src->h - sy);
+		int sw = op->sw > 0 ? min(op->sw, TEX_LW(src) - sx) : (TEX_LW(src) - sx);
+		int sh = op->sh > 0 ? min(op->sh, TEX_LH(src) - sy) : (TEX_LH(src) - sy);
 		int dx = op->full_size ? 0 : op->dx;
 		int dy = op->full_size ? 0 : op->dy;
-		int dw = op->full_size ? dst->w : op->dw;
-		int dh = op->full_size ? dst->h : op->dh;
+		int dw = op->full_size ? TEX_LW(dst) : op->dw;
+		int dh = op->full_size ? TEX_LH(dst) : op->dh;
 		if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
 			return true;
 		for (int ty = 0; ty < dh; ty += sh) {
@@ -1284,8 +1324,8 @@ static bool build_v14(struct parts_construction_process *cproc, struct parts_cp_
 			&& op->radius_x <= 0 && op->radius_y <= 0) {
 		int x = op->full_size ? 0 : op->dx;
 		int y = op->full_size ? 0 : op->dy;
-		int w = op->full_size ? dst->w : op->dw;
-		int h = op->full_size ? dst->h : op->dh;
+		int w = op->full_size ? TEX_LW(dst) : op->dw;
+		int h = op->full_size ? TEX_LH(dst) : op->dh;
 		if (w <= 0 || h <= 0)
 			return true;
 		if (cmd == 88)
@@ -1351,8 +1391,8 @@ static bool build_v14(struct parts_construction_process *cproc, struct parts_cp_
 		int pad = (kind == SH_POLY_FILL) ? 2 : ((int)ceilf(half_lw) + 2);
 		bx0 -= pad; by0 -= pad; bx1 += pad + 1; by1 += pad + 1;
 	} else if (kind == SH_RECT_FILL || kind == SH_RECT_STROKE) {
-		float rw = (float)(op->full_size ? dst->w : op->dw);
-		float rh = (float)(op->full_size ? dst->h : op->dh);
+		float rw = (float)(op->full_size ? TEX_LW(dst) : op->dw);
+		float rh = (float)(op->full_size ? TEX_LH(dst) : op->dh);
 		if (rw <= 0.0f || rh <= 0.0f)
 			return true;
 		float rx_pos = (float)(op->full_size ? 0 : op->dx);
@@ -1375,8 +1415,8 @@ static bool build_v14(struct parts_construction_process *cproc, struct parts_cp_
 		if (in_rect) {
 			int ir_x = op->full_size ? 0 : op->dx;
 			int ir_y = op->full_size ? 0 : op->dy;
-			int ir_w = op->full_size ? dst->w : op->dw;
-			int ir_h = op->full_size ? dst->h : op->dh;
+			int ir_w = op->full_size ? TEX_LW(dst) : op->dw;
+			int ir_h = op->full_size ? TEX_LH(dst) : op->dh;
 			if (ir_w <= 0 || ir_h <= 0)
 				return true;
 			cx = ir_x + ir_w * 0.5f;
@@ -1400,8 +1440,8 @@ static bool build_v14(struct parts_construction_process *cproc, struct parts_cp_
 
 	if (bx0 < 0) bx0 = 0;
 	if (by0 < 0) by0 = 0;
-	if (bx1 > dst->w) bx1 = dst->w;
-	if (by1 > dst->h) by1 = dst->h;
+	if (bx1 > TEX_LW(dst)) bx1 = TEX_LW(dst);
+	if (by1 > TEX_LH(dst)) by1 = TEX_LH(dst);
 	int bw = bx1 - bx0, bh = by1 - by0;
 	if (bw <= 0 || bh <= 0)
 		return true;
@@ -1681,8 +1721,8 @@ static bool cproc_determine_dims(struct parts_construction_process *cproc, int *
 			Texture *cached = cproc_get_cached_texture(op->cg.name);
 			if (!cached)
 				return false;
-			w = cached->w;
-			h = cached->h;
+			w = TEX_LW(cached);
+			h = TEX_LH(cached);
 			found = (w > 0 && h > 0);
 			break;
 		}

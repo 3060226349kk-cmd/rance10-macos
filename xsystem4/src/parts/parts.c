@@ -229,6 +229,29 @@ void parts_common_free_alpha_mask(struct parts_common *common)
 	common->alpha_h = 0;
 }
 
+// Hit tests work in logical pixels. Reduce the RGBA pixels of a supersampled
+// texture (physical pw wide) to its logical size in place, keeping the
+// maximum alpha of each ss x ss block so thin text stays clickable.
+static void parts_reduce_rgba_to_logical(uint8_t *rgba, int pw, int lw, int lh, int ss)
+{
+	for (int y = 0; y < lh; y++) {
+		for (int x = 0; x < lw; x++) {
+			uint8_t a = 0;
+			for (int sy = 0; sy < ss; sy++) {
+				const uint8_t *row = rgba + ((size_t)(y * ss + sy) * pw + (size_t)x * ss) * 4;
+				for (int sx = 0; sx < ss; sx++)
+					a = row[sx * 4 + 3] > a ? row[sx * 4 + 3] : a;
+			}
+			uint8_t *out = rgba + ((size_t)y * lw + x) * 4;
+			const uint8_t *first = rgba + ((size_t)(y * ss) * pw + (size_t)x * ss) * 4;
+			out[0] = first[0];
+			out[1] = first[1];
+			out[2] = first[2];
+			out[3] = a;
+		}
+	}
+}
+
 static void parts_common_build_alpha_mask(struct parts_common *common,
 		const uint8_t *rgba, int w, int h, bool has_alpha)
 {
@@ -298,8 +321,11 @@ bool parts_common_check_alpha(struct parts_state *state, int px, int py)
 				common->alpha_h = -1;
 			} else if (common->texture.w > 0 && common->texture.h > 0) {
 				uint8_t *pixels = gfx_get_pixels(&common->texture);
-				parts_common_build_alpha_mask(common, pixels,
-						common->texture.w, common->texture.h, true);
+				int lw = TEX_LW(&common->texture), lh = TEX_LH(&common->texture);
+				if (TEX_SS(&common->texture) > 1)
+					parts_reduce_rgba_to_logical(pixels, common->texture.w, lw, lh,
+							TEX_SS(&common->texture));
+				parts_common_build_alpha_mask(common, pixels, lw, lh, true);
 				free(pixels);
 			}
 		} else {
@@ -1210,7 +1236,7 @@ bool parts_cg_set_by_index(struct parts *parts, struct parts_cg *cg, int cg_no)
 			free_string(cg->name);
 			cg->name = NULL;
 		}
-		parts_set_dims(parts, &cg->common, cg->common.texture.w, cg->common.texture.h);
+		parts_set_dims(parts, &cg->common, TEX_LW(&cg->common.texture), TEX_LH(&cg->common.texture));
 		parts_dirty(parts);
 		return true;
 	}
@@ -1233,7 +1259,7 @@ bool parts_cg_set(struct parts *parts, struct parts_cg *parts_cg, struct string 
 		if (parts_cg->no > 0 && parts_cg->common.texture.handle &&
 				parts_cg->name && !strcmp(parts_cg->name->text, cg_name->text)) {
 			parts_set_dims(parts, &parts_cg->common,
-					parts_cg->common.texture.w, parts_cg->common.texture.h);
+					TEX_LW(&parts_cg->common.texture), TEX_LH(&parts_cg->common.texture));
 			parts_dirty(parts);
 			return true;
 		}
@@ -3240,15 +3266,16 @@ bool PE_save_thumbnail(struct string *filename, int reduction_factor)
 		reduction_factor = 1;
 
 	Texture *src = gfx_main_surface();
+	int src_lw = TEX_LW(src), src_lh = TEX_LH(src);
 	int w, h;
 	if (ain->version >= 12 || reduction_factor > 16) {
 		w = reduction_factor;
-		h = src->w > 0 ? (int)((int64_t)src->h * w / src->w) : 1;
+		h = src_lw > 0 ? (int)((int64_t)src_lh * w / src_lw) : 1;
 		if (h < 1)
 			h = 1;
 	} else {
-		w = src->w / reduction_factor;
-		h = src->h / reduction_factor;
+		w = src_lw / reduction_factor;
+		h = src_lh / reduction_factor;
 	}
 
 	// Downscale by repeatedly halving until we are within a factor of two of
@@ -3257,9 +3284,10 @@ bool PE_save_thumbnail(struct string *filename, int reduction_factor)
 	Texture tmp, *cur = src;
 	bool have_tmp = false;
 	while (cur->w / 2 > w && cur->h / 2 > h) {
+		// halve the *physical* size; the source rect is the logical extent
 		Texture next;
 		gfx_init_texture_blank(&next, cur->w / 2, cur->h / 2);
-		gfx_copy_stretch_with_alpha_map(&next, 0, 0, next.w, next.h, cur, 0, 0, cur->w, cur->h);
+		gfx_copy_stretch_with_alpha_map(&next, 0, 0, next.w, next.h, cur, 0, 0, TEX_LW(cur), TEX_LH(cur));
 		if (have_tmp)
 			gfx_delete_texture(&tmp);
 		tmp = next;
@@ -3269,7 +3297,7 @@ bool PE_save_thumbnail(struct string *filename, int reduction_factor)
 
 	Texture dst;
 	gfx_init_texture_blank(&dst, w, h);
-	gfx_copy_stretch_with_alpha_map(&dst, 0, 0, w, h, cur, 0, 0, cur->w, cur->h);
+	gfx_copy_stretch_with_alpha_map(&dst, 0, 0, w, h, cur, 0, 0, TEX_LW(cur), TEX_LH(cur));
 	if (have_tmp)
 		gfx_delete_texture(&tmp);
 

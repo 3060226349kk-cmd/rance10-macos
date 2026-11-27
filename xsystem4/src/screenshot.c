@@ -113,6 +113,19 @@ void screenshot_save(void)
 
 }
 
+#elif defined(ALICEHUB_MACOS)
+#include "EnginePlatformMac.h"
+
+void screenshot_save(void)
+{
+	char *name = alicehub_macos_default_screenshot_path();
+	if (!name)
+		return;
+	gfx_save_texture(gfx_main_surface(), name, ALCG_PNG);
+	NOTICE("Screenshot saved to %s", name);
+	free(name);
+}
+
 #else
 
 static char *default_filename(void)

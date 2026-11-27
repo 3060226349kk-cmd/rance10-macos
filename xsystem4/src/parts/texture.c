@@ -14,10 +14,32 @@ struct parts_texture_backup {
 	uint8_t *data;
 	uLongf size;
 	int width, height;
+	int ss;
 	GLint min_filter, mag_filter, wrap_s, wrap_t;
 	bool opaque;
 	struct parts_texture_backup *next;
 };
+
+// Box-filter supersampled RGBA pixels (pw x ph physical) down to logical size.
+static uint8_t *rgba_downsample(const uint8_t *src, int pw, int ph, int ss)
+{
+	int lw = pw / ss, lh = ph / ss;
+	uint8_t *dst = xmalloc((size_t)lw * lh * 4);
+	for (int y = 0; y < lh; y++) {
+		for (int x = 0; x < lw; x++) {
+			unsigned acc[4] = {0};
+			for (int sy = 0; sy < ss; sy++) {
+				const uint8_t *p = src + ((size_t)(y * ss + sy) * pw + (size_t)x * ss) * 4;
+				for (int sx = 0; sx < ss * 4; sx++)
+					acc[sx & 3] += p[sx];
+			}
+			uint8_t *o = dst + ((size_t)y * lw + x) * 4;
+			for (int c = 0; c < 4; c++)
+				o[c] = (uint8_t)((acc[c] + (unsigned)(ss * ss) / 2) / (unsigned)(ss * ss));
+		}
+	}
+	return dst;
+}
 
 static void suspend_texture(struct parts_state *state, Texture *texture)
 {
@@ -28,6 +50,7 @@ static void suspend_texture(struct parts_state *state, Texture *texture)
 	b->target = texture;
 	b->width = texture->w;
 	b->height = texture->h;
+	b->ss = TEX_SS(texture);
 	b->opaque = texture->opaque;
 	glBindTexture(GL_TEXTURE_2D, texture->handle);
 	glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &b->min_filter);
@@ -100,6 +123,7 @@ void parts_state_resume_textures(struct parts_state *state)
 					|| size != (uLongf)b->width * b->height * 4)
 				VM_ERROR("Could not restore a suspended Parts texture");
 			gfx_init_texture_with_pixels(b->target, b->width, b->height, pixels);
+			b->target->ss = b->ss;
 			b->target->opaque = b->opaque;
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, b->min_filter);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, b->mag_filter);
@@ -135,6 +159,15 @@ int parts_copy_texture_pixels(struct parts_state *state, Texture *texture, struc
 		glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &out->wrap_t);
 		glBindTexture(GL_TEXTURE_2D, (GLuint)prev_binding);
 		out->rgba = gfx_get_pixels(texture);
+		if (out->rgba && TEX_SS(texture) > 1) {
+			// Saves hold logical-resolution pixels, so they load the same
+			// with or without supersampling.
+			uint8_t *small = rgba_downsample(out->rgba, texture->w, texture->h, TEX_SS(texture));
+			free(out->rgba);
+			out->rgba = small;
+			out->w = TEX_LW(texture);
+			out->h = TEX_LH(texture);
+		}
 		return out->rgba ? 1 : -1;
 	}
 	if (state) {
@@ -152,6 +185,12 @@ int parts_copy_texture_pixels(struct parts_state *state, Texture *texture, struc
 				out->rgba = pixels;
 				out->w = b->width;
 				out->h = b->height;
+				if (b->ss > 1) {
+					out->rgba = rgba_downsample(pixels, b->width, b->height, b->ss);
+					free(pixels);
+					out->w = b->width / b->ss;
+					out->h = b->height / b->ss;
+				}
 				out->min_filter = b->min_filter;
 				out->mag_filter = b->mag_filter;
 				out->wrap_s = b->wrap_s;

@@ -39,6 +39,8 @@
 #include "system4/file.h"
 #ifdef ALICEHUB_IOS
 #include "EnginePlatform.h"
+#elif defined(ALICEHUB_MACOS)
+#include "EnginePlatformMac.h"
 #endif
 
 static int SystemService_GetMixerName(int n, struct string **name)
@@ -180,7 +182,15 @@ static bool SystemService_ChangeFullScreen(void)
 	return gfx_set_fullscreen(true);
 }
 
+#ifdef ALICEHUB_MACOS
+static bool SystemService_InitMainWindowPosAndSize(void)
+{
+	alicehub_macos_request_reset_window();
+	return true;
+}
+#else
 HLL_WARN_UNIMPLEMENTED(false, bool, SystemService, InitMainWindowPosAndSize);
+#endif
 
 static bool SystemService_UpdateView(void)
 {
@@ -265,7 +275,7 @@ struct window_settings {
 static struct window_settings window_settings = {
 	.aspect_ratio = ASPECT_RATIO_NORMAL,
 	.scaling_type = SCALING_NORMAL,
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
 	.wait_vsync = true,
 #else
 	.wait_vsync = false,
@@ -290,7 +300,7 @@ enum window_settings_id {
 	WINDOW_SETTINGS_CLOSE_GAME_CONFIRM = 6,
 };
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_MACOS)
 #define WAIT_VSYNC_JSON_KEY "wait_vsync_v2"
 #else
 #define WAIT_VSYNC_JSON_KEY "wait_vsync"
@@ -304,6 +314,12 @@ static void save_window_settings(void)
 	cJSON_Delete(root);
 }
 
+void system_service_sync_wait_vsync(bool wait)
+{
+	window_settings.wait_vsync = wait;
+	save_window_settings();
+}
+
 static void load_window_settings(void)
 {
 	cJSON *root = load_json("WindowSetting.json");
@@ -314,6 +330,18 @@ static void load_window_settings(void)
 		window_settings.wait_vsync = cJSON_IsTrue(v);
 		gfx_set_wait_vsync(window_settings.wait_vsync);
 	}
+#ifdef ALICEHUB_MACOS
+	else {
+		// Upgrade legacy WindowSetting.json ("wait_vsync") to WAIT_VSYNC_JSON_KEY
+		if ((v = cJSON_GetObjectItem(root, "wait_vsync")) && cJSON_IsTrue(v)) {
+			window_settings.wait_vsync = true;
+		}
+		gfx_set_wait_vsync(window_settings.wait_vsync);
+		cJSON_Delete(root);
+		save_window_settings();
+		return;
+	}
+#endif
 	cJSON_Delete(root);
 }
 
@@ -365,6 +393,7 @@ static bool SystemService_GetWindowSetting(int type, int *value)
 		*value = window_settings.scaling_type;
 		break;
 	case WINDOW_SETTINGS_WAIT_VSYNC:
+		window_settings.wait_vsync = gfx_get_wait_vsync();
 		*value = window_settings.wait_vsync;
 		break;
 	case WINDOW_SETTINGS_RECORD_POS_SIZE:
@@ -528,6 +557,10 @@ static void SystemService_OpenPlayingManual(void) {
 #elif defined(ALICEHUB_IOS)
 	char *filename = get_manual_filename();
 	alicehub_ios_open_manual(filename);
+	free(filename);
+#elif defined(ALICEHUB_MACOS)
+	char *filename = get_manual_filename();
+	alicehub_macos_open_manual(filename);
 	free(filename);
 #else
 	char *filename = get_manual_filename();
@@ -761,11 +794,13 @@ static bool SystemService_SetWaitVSyncMode(int mode)
 {
 	window_settings.wait_vsync = !!mode;
 	gfx_set_wait_vsync(window_settings.wait_vsync);
+	save_window_settings();
 	return true;
 }
 
 static int SystemService_GetWaitVSyncMode(void)
 {
+	window_settings.wait_vsync = gfx_get_wait_vsync();
 	return window_settings.wait_vsync ? 1 : 0;
 }
 

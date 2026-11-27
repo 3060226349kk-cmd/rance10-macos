@@ -15,6 +15,7 @@
  */
 
 #include <math.h>
+#include <string.h>
 #include <SDL.h>
 #include "gfx/gl.h"
 #include <cglm/cglm.h>
@@ -46,10 +47,14 @@ struct copy_data {
 	float threshold;
 	float threshold2;
 	GLuint dst_texture;
+	// supersampling factors of the source/destination textures (0 = 1);
+	// set by the draw helpers, used where a shader works in texel space
+	int src_ss;
+	int dst_ss;
 };
 
 #define ROTATE_DATA(dst, _sx, _sy, _w, _h)		\
-	{ .dx = 0, .dy = 0, .sx=_sx, .sy=_sy, .w=_w, .h=_h, .sw=_w, .sh=_h, .vpx=0, .vpy=0, .vpw=dst->w, .vph=dst->h }
+	{ .dx = 0, .dy = 0, .sx=_sx, .sy=_sy, .w=_w, .h=_h, .sw=_w, .sh=_h, .vpx=0, .vpy=0, .vpw=TEX_LW(dst), .vph=TEX_LH(dst) }
 
 // set copy_data required for a stretch operation
 #define STRETCH_DATA(_dx, _dy, _dw, _dh, _sx, _sy, _sw, _sh)		\
@@ -82,12 +87,52 @@ static struct copy_shader amap_saturate_shader;
 static struct copy_shader blend_rmap_color_shader;
 static struct copy_shader dilate_shader;
 
+#define DILATE_CACHE_SETS 512
+#define DILATE_CACHE_WAYS 4
+
+struct dilate_cache_entry {
+	GLuint src_handle;
+	int threshold_q;
+	int src_w;
+	int src_h;
+	int src_ss;
+	uint64_t last_used;
+	Texture tex;
+};
+
+static struct dilate_cache_entry s_dilate_cache[DILATE_CACHE_SETS][DILATE_CACHE_WAYS];
+static uint64_t s_dilate_tick = 0;
+
+static void dilate_cache_reset_on_gl_loss(void)
+{
+	memset(s_dilate_cache, 0, sizeof(s_dilate_cache));
+	s_dilate_tick = 0;
+}
+
+void gfx_draw_invalidate_glyph_cache(GLuint glyph_handle)
+{
+	if (!glyph_handle)
+		return;
+	uint32_t set_idx = ((uint32_t)glyph_handle * 2654435761u) & (DILATE_CACHE_SETS - 1);
+	for (int w = 0; w < DILATE_CACHE_WAYS; w++) {
+		struct dilate_cache_entry *e = &s_dilate_cache[set_idx][w];
+		if (e->src_handle == glyph_handle) {
+			Texture victim = e->tex;
+			memset(e, 0, sizeof(*e));
+			if (victim.handle)
+				gfx_delete_texture(&victim);
+		}
+	}
+}
+
 static void prepare_copy_shader(struct gfx_render_job *job, void *data)
 {
 	struct copy_shader *s = (struct copy_shader*)job->shader;
 	struct copy_data *d = (struct copy_data*)data;
-	glUniform2f(s->bot_left, d->sx, d->sy);
-	glUniform2f(s->top_right, d->sx + d->w, d->sy + d->h);
+	// bot_left/top_right are compared in source texel space (hitbox shaders)
+	int sss = d->src_ss > 0 ? d->src_ss : 1;
+	glUniform2f(s->bot_left, d->sx * sss, d->sy * sss);
+	glUniform2f(s->top_right, (d->sx + d->w) * sss, (d->sy + d->h) * sss);
 
 	glUniform4f(s->color, d->r, d->g, d->b, d->a);
 	glUniform1f(s->threshold, d->threshold);
@@ -108,8 +153,10 @@ static void load_copy_shader(struct copy_shader *s, const char *v_path, const ch
 static void prepare_copy_straight_alpha_shader(possibly_unused struct gfx_render_job *job, void *data)
 {
 	struct copy_data *d = data;
+	// dst_origin is compared with gl_FragCoord, i.e. physical pixels
+	int dss = d->dst_ss > 0 ? d->dst_ss : 1;
 	glUniform1i(copy_straight_alpha_dst, 1);
-	glUniform2i(copy_straight_alpha_origin, d->dx, d->dy);
+	glUniform2i(copy_straight_alpha_origin, d->dx * dss, d->dy * dss);
 	glActiveTexture(GL_TEXTURE1);
 	glBindTexture(GL_TEXTURE_2D, d->dst_texture);
 	glActiveTexture(GL_TEXTURE0);
@@ -182,6 +229,7 @@ static void draw_load_shaders(void)
 
 static void draw_on_gl_reset(possibly_unused void *user)
 {
+	dilate_cache_reset_on_gl_loss();
 	draw_load_shaders();
 }
 
@@ -199,10 +247,19 @@ static void run_draw_shader(Shader *s, Texture *dst, Texture *src, mat4 mw_trans
 		return;
 	if (data->vpw <= 0 || data->vph <= 0)
 		return;
-	int64_t sc_x0 = data->vpx;
-	int64_t sc_y0 = data->vpy;
-	int64_t sc_x1 = sc_x0 + data->vpw;
-	int64_t sc_y1 = sc_y0 + data->vph;
+	// copy_data coordinates are logical pixels; a supersampled destination
+	// stores ss x more pixels, so scale the viewport (and scissor) by its ss.
+	// The view transform maps the logical rectangle onto the whole viewport,
+	// so every draw into a supersampled texture lands correctly, upscaled.
+	int64_t dss = dst ? TEX_SS(dst) : 1;
+	int64_t vp_x = (int64_t)data->vpx * dss;
+	int64_t vp_y = (int64_t)data->vpy * dss;
+	int64_t vp_w = (int64_t)data->vpw * dss;
+	int64_t vp_h = (int64_t)data->vph * dss;
+	int64_t sc_x0 = vp_x;
+	int64_t sc_y0 = vp_y;
+	int64_t sc_x1 = sc_x0 + vp_w;
+	int64_t sc_y1 = sc_y0 + vp_h;
 	if (dst) {
 		if (sc_x0 < 0) sc_x0 = 0;
 		if (sc_y0 < 0) sc_y0 = 0;
@@ -213,7 +270,7 @@ static void run_draw_shader(Shader *s, Texture *dst, Texture *src, mat4 mw_trans
 		return;
 	if (src && dst && src->handle && src->handle == dst->handle)
 		gfx_flush_draw_target(dst);
-	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, data->vpx, data->vpy, data->vpw, data->vph);
+	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, (int)vp_x, (int)vp_y, (int)vp_w, (int)vp_h);
 	glEnable(GL_SCISSOR_TEST);
 	glScissor((GLint)sc_x0, (GLint)sc_y0, (GLsizei)(sc_x1 - sc_x0), (GLsizei)(sc_y1 - sc_y0));
 
@@ -235,12 +292,17 @@ static void _run_copy_shader(Shader *s, Texture *dst, Texture *src, GLfloat src_
 {
 	if (data->w <= 0 || data->h <= 0 || data->sw <= 0 || data->sh <= 0)
 		return;
-	GLfloat scale_x = (GLfloat)data->w / data->sw;
-	GLfloat scale_y = (GLfloat)data->h / data->sh;
+	// The source rectangle (sx, sy, sw, sh) is in *logical* source pixels;
+	// scale it by the source's supersampling factor to get texels. With
+	// ss = 1 this is exactly the historical transform.
+	int sss = src ? TEX_SS(src) : 1;
+	data->src_ss = sss;
+	GLfloat scale_x = (GLfloat)data->w / ((GLfloat)data->sw * sss);
+	GLfloat scale_y = (GLfloat)data->h / ((GLfloat)data->sh * sss);
 
 	mat4 mw_transform = MAT4(
-	     src_w * scale_x, 0,               0, -data->sx * scale_x,
-	     0,               src_h * scale_y, 0, -data->sy * scale_y,
+	     src_w * scale_x, 0,               0, -data->sx * sss * scale_x,
+	     0,               src_h * scale_y, 0, -data->sy * sss * scale_y,
 	     0,               0,               1, 0,
 	     0,               0,               0, 1);
 	mat4 wv_transform = WV_TRANSFORM(data->w, data->h);
@@ -261,8 +323,11 @@ static void run_fill_shader(Shader *s, Texture *dst, struct copy_data *data)
 	// Copy the target sub-region of `dst` into a temporary texture first so `dst`
 	// is never simultaneously bound as the draw FBO attachment and GL_TEXTURE0
 	// (avoiding GLES 3.0 feedback loops) and UVs map directly to `(dx, dy, w, h)`.
+	// The copy keeps the destination's supersampling so no detail is lost.
+	int dss = TEX_SS(dst);
 	Texture tmp = {0};
-	gfx_init_texture_blank(&tmp, data->w, data->h);
+	gfx_init_texture_blank(&tmp, data->w * dss, data->h * dss);
+	tmp.ss = dss;
 	glBindTexture(GL_TEXTURE_2D, tmp.handle);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -270,7 +335,7 @@ static void run_fill_shader(Shader *s, Texture *dst, struct copy_data *data)
 	struct copy_data copy = COPY_DATA(0, 0, data->dx, data->dy, data->w, data->h);
 	run_copy_shader(&copy_shader.s, &tmp, dst, &copy);
 	glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
-	_run_copy_shader(s, dst, &tmp, data->w, data->h, data);
+	_run_copy_shader(s, dst, &tmp, tmp.w, tmp.h, data);
 	gfx_delete_texture(&tmp);
 }
 
@@ -828,8 +893,8 @@ static void copy_rot_zoom(Texture *dst, Texture *src, int sx, int sy, int w, int
 {
 	if (!gfx_remap_texture(dst) || !gfx_remap_texture(src))
 		return;
-	w = min(w, src->w - sx);
-	h = min(h, src->h - sy);
+	w = min(w, TEX_LW(src) - sx);
+	h = min(h, TEX_LH(src) - sy);
 	// 1. scale src vertices to texture size
 	// 2. translate so that center point of copy region is at origin
 	// 3. rotate
@@ -837,27 +902,28 @@ static void copy_rot_zoom(Texture *dst, Texture *src, int sx, int sy, int w, int
 	// 4. tranlate to center of dst texture
 	// (applied in reverse order)
 	mat4 mw_transform = GLM_MAT4_IDENTITY_INIT;
-	glm_translate(mw_transform, (vec3){ dst->w/2.0, dst->h/2.0, 0 });
+	glm_translate(mw_transform, (vec3){ TEX_LW(dst)/2.0, TEX_LH(dst)/2.0, 0 });
 	glm_scale(mw_transform, (vec3){ mag, mag, 0 });
 	glm_rotate_z(mw_transform, -rotate * (M_PI/180.0), mw_transform);
 	glm_translate(mw_transform, (vec3){ -(sx+w/2.0), -(sy+h/2.0), 0 });
-	glm_scale(mw_transform, (vec3){ src->w, src->h, 1 });
+	glm_scale(mw_transform, (vec3){ TEX_LW(src), TEX_LH(src), 1 });
 
-	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
+	mat4 wv_transform = WV_TRANSFORM(TEX_LW(dst), TEX_LH(dst));
 
 	struct copy_data data = ROTATE_DATA(dst, sx, sy, w, h);
+	data.src_ss = TEX_SS(src);
 	run_draw_shader(shader, dst, src, mw_transform, wv_transform, &data);
 }
 
 void gfx_copy_rot_zoom(Texture *dst, Texture *src, int sx, int sy, int w, int h, float rotate, float mag)
 {
-	gfx_fill_amap(dst, 0, 0, dst->w, dst->h, 0);
+	gfx_fill_amap(dst, 0, 0, TEX_LW(dst), TEX_LH(dst), 0);
 	copy_rot_zoom(dst, src, sx, sy, w, h, rotate, mag, &hitbox_noblend_shader.s);
 }
 
 void gfx_copy_rot_zoom_amap(Texture *dst, Texture *src, int sx, int sy, int w, int h, float rotate, float mag)
 {
-	gfx_fill_amap(dst, 0, 0, dst->w, dst->h, 0);
+	gfx_fill_amap(dst, 0, 0, TEX_LW(dst), TEX_LH(dst), 0);
 
 	glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
 	copy_rot_zoom(dst, src, sx, sy, w, h, rotate, mag, &hitbox_shader.s);
@@ -871,7 +937,7 @@ void gfx_copy_rot_zoom_use_amap(Texture *dst, Texture *src, int sx, int sy, int 
 
 void gfx_copy_rot_zoom2(Texture *dst, float cx, float cy, Texture *src, float scx, float scy, float rot, float mag)
 {
-	gfx_fill_amap(dst, 0, 0, dst->w, dst->h, 0);
+	gfx_fill_amap(dst, 0, 0, TEX_LW(dst), TEX_LH(dst), 0);
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
 
 	// 1. scale src vertices to texture size
@@ -885,11 +951,12 @@ void gfx_copy_rot_zoom2(Texture *dst, float cx, float cy, Texture *src, float sc
 	glm_scale(mw_transform, (vec3){ mag, mag, 0 });
 	glm_rotate_z(mw_transform, -rot * (M_PI/180.0), mw_transform);
 	glm_translate(mw_transform, (vec3){ -scx, -scy, 0 });
-	glm_scale(mw_transform, (vec3){ src->w, src->h, 1 });
+	glm_scale(mw_transform, (vec3){ TEX_LW(src), TEX_LH(src), 1 });
 
-	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
+	mat4 wv_transform = WV_TRANSFORM(TEX_LW(dst), TEX_LH(dst));
 
-	struct copy_data data = ROTATE_DATA(dst, 0, 0, src->w, src->h);
+	struct copy_data data = ROTATE_DATA(dst, 0, 0, TEX_LW(src), TEX_LH(src));
+	data.src_ss = TEX_SS(src);
 	run_draw_shader(&hitbox_shader.s, dst, src, mw_transform, wv_transform, &data);
 	restore_blend_mode();
 }
@@ -897,13 +964,13 @@ void gfx_copy_rot_zoom2(Texture *dst, float cx, float cy, Texture *src, float sc
 static void copy_rotate_y(Texture *dst, Texture *front, Texture *back, int sx, int sy, int w, int h, float rot, float mag, Shader *shader)
 {
 	Texture *src = front;
-	vec3 scale = { src->w * mag, src->h * mag, 0 };
+	vec3 scale = { TEX_LW(src) * mag, TEX_LH(src) * mag, 0 };
 	if (rot > 90.0 && rot <= 270.0) {
 		src = back;
 		scale[0] *= -1.0f;
 	}
 
-	gfx_fill_amap(dst, 0, 0, dst->w, dst->h, 0);
+	gfx_fill_amap(dst, 0, 0, TEX_LW(dst), TEX_LH(dst), 0);
 
 	mat4 mw_transform = GLM_MAT4_IDENTITY_INIT;
 	glm_rotate_y(mw_transform, rot * (M_PI/180.0), mw_transform);
@@ -913,11 +980,12 @@ static void copy_rotate_y(Texture *dst, Texture *front, Texture *back, int sx, i
 	mat4 proj_transform;
 	float fov = 45.0 * (M_PI / 180.0);
 	// calculate the camera distance such that the height at the pivot is unchanged
-	float cam_off = ((float)dst->h * 0.5) / tanf(fov * 0.5);
-	glm_perspective(fov, (float)dst->w / dst->h, 0.1, cam_off + w * mag, proj_transform);
+	float cam_off = ((float)TEX_LH(dst) * 0.5) / tanf(fov * 0.5);
+	glm_perspective(fov, (float)TEX_LW(dst) / TEX_LH(dst), 0.1, cam_off + w * mag, proj_transform);
 	glm_translate(proj_transform, (vec3){ 0, 0, -cam_off });
 
 	struct copy_data data = ROTATE_DATA(dst, sx, sy, w, h);
+	data.src_ss = TEX_SS(src);
 	run_draw_shader(shader, dst, src, mw_transform, proj_transform, &data);
 }
 
@@ -942,21 +1010,22 @@ static void copy_rotate_x(Texture *dst, Texture *front, Texture *back, int sx, i
 	}
 
 
-	gfx_fill_amap(dst, 0, 0, dst->w, dst->h, 0);
+	gfx_fill_amap(dst, 0, 0, TEX_LW(dst), TEX_LH(dst), 0);
 
 	mat4 mw_transform = GLM_MAT4_IDENTITY_INIT;
 	glm_rotate_x(mw_transform, rot * (M_PI/180.0), mw_transform);
-	glm_scale(mw_transform, (vec3){ src->w * mag, src->h * mag * flip_y, 0 });
+	glm_scale(mw_transform, (vec3){ TEX_LW(src) * mag, TEX_LH(src) * mag * flip_y, 0 });
 	glm_translate(mw_transform, (vec3){ -0.5, -0.5, 0});
 
 	mat4 proj_transform;
 	float fov = 22.5 * (M_PI / 180.0);
 	// calculate the camera distance such that the height at the pivot is unchanged
-	float cam_off = ((float)dst->h * 0.5) / tanf(fov * 0.5);
-	glm_perspective(fov, (float)dst->w / dst->h, 0.1, cam_off + w * mag, proj_transform);
+	float cam_off = ((float)TEX_LH(dst) * 0.5) / tanf(fov * 0.5);
+	glm_perspective(fov, (float)TEX_LW(dst) / TEX_LH(dst), 0.1, cam_off + w * mag, proj_transform);
 	glm_translate(proj_transform, (vec3){ 0, 0, -cam_off });
 
 	struct copy_data data = ROTATE_DATA(dst, sx, sy, w, h);
+	data.src_ss = TEX_SS(src);
 	run_draw_shader(shader, dst, src, mw_transform, proj_transform, &data);
 }
 
@@ -973,8 +1042,8 @@ void gfx_copy_rotate_x_use_amap(Texture *dst, Texture *front, Texture *back, int
 void gfx_copy_reverse_LR(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
 	mat4 mw_transform = MAT4(
-	     -src->w, 0,      0, sx + w,
-	     0,       src->h, 0, -sy,
+	     -TEX_LW(src), 0,  0, sx + w,
+	     0,       TEX_LH(src), 0, -sy,
 	     0,       0,      1, 0,
 	     0,       0,      0, 1);
 	mat4 wv_transform = WV_TRANSFORM(w, h);
@@ -990,8 +1059,8 @@ void gfx_copy_reverse_LR(Texture *dst, int dx, int dy, Texture *src, int sx, int
 void gfx_copy_reverse_UD(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
 	mat4 mw_transform = MAT4(
-	     src->w, 0,       0, -sx,
-	     0,      -src->h, 0, sy + h,
+	     TEX_LW(src), 0,  0, -sx,
+	     0,      -TEX_LH(src), 0, sy + h,
 	     0,      0,       1, 0,
 	     0,      0,       0, 1);
 	mat4 wv_transform = WV_TRANSFORM(w, h);
@@ -1007,8 +1076,8 @@ void gfx_copy_reverse_UD(Texture *dst, int dx, int dy, Texture *src, int sx, int
 void gfx_copy_reverse_amap_LR(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
 	mat4 mw_transform = MAT4(
-	     -src->w, 0,      0, sx + w,
-	     0,       src->h, 0, -sy,
+	     -TEX_LW(src), 0,  0, sx + w,
+	     0,       TEX_LH(src), 0, -sy,
 	     0,       0,      1, 0,
 	     0,       0,      0, 1);
 	mat4 wv_transform = WV_TRANSFORM(w, h);
@@ -1024,8 +1093,8 @@ void gfx_copy_reverse_amap_LR(Texture *dst, int dx, int dy, Texture *src, int sx
 void gfx_copy_reverse_amap_UD(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
 	mat4 mw_transform = MAT4(
-	     src->w, 0,       0, -sx,
-	     0,      -src->h, 0, sy + h,
+	     TEX_LW(src), 0,  0, -sx,
+	     0,      -TEX_LH(src), 0, sy + h,
 	     0,      0,       1, 0,
 	     0,      0,       0, 1);
 	mat4 wv_transform = WV_TRANSFORM(w, h);
@@ -1041,8 +1110,8 @@ void gfx_copy_reverse_amap_UD(Texture *dst, int dx, int dy, Texture *src, int sx
 void gfx_copy_reverse_LR_with_alpha_map(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
 	mat4 mw_transform = MAT4(
-	     -src->w, 0,      0, sx + w,
-	     0,       src->h, 0, -sy,
+	     -TEX_LW(src), 0,  0, sx + w,
+	     0,       TEX_LH(src), 0, -sy,
 	     0,       0,      1, 0,
 	     0,       0,      0, 1);
 	mat4 wv_transform = WV_TRANSFORM(w, h);
@@ -1213,8 +1282,8 @@ void gfx_copy_grayscale_with_alpha_map(Texture *dst, int dx, int dy, Texture *sr
 void gfx_copy_grayscale_reverse_LR_with_alpha_map(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
 	mat4 mw_transform = MAT4(
-	     -src->w, 0,      0, sx + w,
-	     0,       src->h, 0, -sy,
+	     -TEX_LW(src), 0,  0, sx + w,
+	     0,       TEX_LH(src), 0, -sy,
 	     0,       0,      1, 0,
 	     0,       0,      0, 1);
 	mat4 wv_transform = WV_TRANSFORM(w, h);
@@ -1229,27 +1298,38 @@ void gfx_copy_grayscale_reverse_LR_with_alpha_map(Texture *dst, int dx, int dy, 
 
 static void draw_line(Texture *dst, int x0, int y0, int x1, int y1, struct copy_data *data)
 {
-	GLfloat w = dst->w;
-	GLfloat h = dst->h;
-
-	mat4 mw_transform = MAT4(
-	     x1 - x0, 0,       0, x0,
-	     0,       y1 - y0, 0, y0,
-	     0,       0,       1, 0,
-	     0,       0,       0, 1);
+	// The view transform maps logical coordinates onto the destination's
+	// whole (physical) viewport.
+	int dss = TEX_SS(dst);
+	GLfloat w = (GLfloat)dst->w / dss;
+	GLfloat h = (GLfloat)dst->h / dss;
 	mat4 wv_transform = WV_TRANSFORM(w, h);
 
-	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, w, h);
+	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, dst->w, dst->h);
 
-	struct gfx_render_job job = {
-		.shader = &fill_shader.s,
-		.shape = GFX_LINE,
-		.texture = 0,
-		.world_transform = mw_transform[0],
-		.view_transform = wv_transform[0],
-		.data = data
-	};
-	gfx_render(&job);
+	// A GL line is one physical pixel wide. On a supersampled destination
+	// draw it ss x ss times, one physical pixel apart, so it stays one
+	// logical pixel wide. (ss = 1: a single pass, as before.)
+	for (int oy = 0; oy < dss; oy++) {
+		for (int ox = 0; ox < dss; ox++) {
+			GLfloat fx = (GLfloat)ox / dss;
+			GLfloat fy = (GLfloat)oy / dss;
+			mat4 mw_transform = MAT4(
+			     x1 - x0, 0,       0, x0 + fx,
+			     0,       y1 - y0, 0, y0 + fy,
+			     0,       0,       1, 0,
+			     0,       0,       0, 1);
+			struct gfx_render_job job = {
+				.shader = &fill_shader.s,
+				.shape = GFX_LINE,
+				.texture = 0,
+				.world_transform = mw_transform[0],
+				.view_transform = wv_transform[0],
+				.data = data
+			};
+			gfx_render(&job);
+		}
+	}
 
 	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
 }
@@ -1288,9 +1368,100 @@ void gfx_draw_quadrilateral(Texture *dst, Texture *src, struct gfx_vertex vertic
 	restore_blend_mode();
 }
 
+static Texture *get_or_build_dilated_glyph(Texture *glyph, float threshold)
+{
+	if (!glyph || (!gfx_remap_texture(glyph) && !glyph->handle))
+		return NULL;
+	if (glyph->w <= 0 || glyph->h <= 0)
+		return NULL;
+	int gss = TEX_SS(glyph);
+	int gw = glyph->w / gss;
+	int gh = glyph->h / gss;
+	if (gw <= 0 || gh <= 0)
+		return NULL;
+
+	int threshold_q = (int)lroundf(threshold * 256.0f);
+	uint32_t set_idx = ((uint32_t)glyph->handle * 2654435761u) & (DILATE_CACHE_SETS - 1);
+	struct dilate_cache_entry *ways = s_dilate_cache[set_idx];
+	int victim_idx = 0;
+
+	for (int i = 0; i < DILATE_CACHE_WAYS; i++) {
+		struct dilate_cache_entry *e = &ways[i];
+		if (e->src_handle == glyph->handle &&
+		    e->threshold_q == threshold_q &&
+		    e->src_w == glyph->w &&
+		    e->src_h == glyph->h &&
+		    e->src_ss == gss &&
+		    (gfx_remap_texture(&e->tex) || e->tex.handle)) {
+			e->last_used = ++s_dilate_tick;
+			return &e->tex;
+		}
+		if (e->src_handle == 0) {
+			victim_idx = i;
+			for (int j = i + 1; j < DILATE_CACHE_WAYS; j++) {
+				struct dilate_cache_entry *ej = &ways[j];
+				if (ej->src_handle == glyph->handle &&
+				    ej->threshold_q == threshold_q &&
+				    ej->src_w == glyph->w &&
+				    ej->src_h == glyph->h &&
+				    ej->src_ss == gss &&
+				    (gfx_remap_texture(&ej->tex) || ej->tex.handle)) {
+					ej->last_used = ++s_dilate_tick;
+					return &ej->tex;
+				}
+			}
+			break;
+		}
+		if (e->last_used < ways[victim_idx].last_used)
+			victim_idx = i;
+	}
+
+	struct dilate_cache_entry *slot = &ways[victim_idx];
+	if (slot->tex.handle) {
+		Texture old_tex = slot->tex;
+		memset(slot, 0, sizeof(*slot));
+		gfx_delete_texture(&old_tex);
+	}
+
+	Texture baked = {0};
+	gfx_init_texture_rmap(&baked, glyph->w, glyph->h, NULL);
+	if (!baked.handle)
+		return NULL;
+	baked.ss = gss;
+
+	glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ZERO, GL_ONE, GL_ZERO);
+	struct copy_data bake_data = STRETCH_DATA(0, 0, gw, gh, 0, 0, gw, gh);
+	bake_data.r = 1.0f;
+	bake_data.g = 1.0f;
+	bake_data.b = 1.0f;
+	bake_data.a = -1.0f;
+	bake_data.threshold = threshold;
+	run_copy_shader(&dilate_shader.s, &baked, glyph, &bake_data);
+
+	slot->src_handle = glyph->handle;
+	slot->threshold_q = threshold_q;
+	slot->src_w = glyph->w;
+	slot->src_h = glyph->h;
+	slot->src_ss = gss;
+	slot->last_used = ++s_dilate_tick;
+	slot->tex = baked;
+	return &slot->tex;
+}
+
 // XXX: Not an actual DrawGraph function; used for rendering text
 void gfx_draw_glyph_mode(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color, float scale_x, float bold_width, enum glyph_blend_mode mode)
 {
+	// Glyph textures may be supersampled; all coordinates here are logical.
+	int gss = TEX_SS(glyph);
+	int gw = glyph->w / gss;
+	int gh = glyph->h / gss;
+
+	Texture *cached_dilated = NULL;
+	if (bold_width >= 0.01f && bold_width <= 4.0f) {
+		cached_dilated = get_or_build_dilated_glyph(glyph, bold_width * gss);
+	}
+
 	switch (mode) {
 	case GLYPH_BLEND:
 		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
@@ -1311,17 +1482,20 @@ void gfx_draw_glyph_mode(Texture *dst, float dx, int dy, Texture *glyph, SDL_Col
 
 	dx = roundf(dx);
 	struct copy_data data = STRETCH_DATA(
-			dx, dy, glyph->w * scale_x, glyph->h,
-			0,  0,  glyph->w,           glyph->h);
+			dx, dy, gw * scale_x, gh,
+			0,  0,  gw,           gh);
 	data.r = color.r / 255.0;
 	data.g = color.g / 255.0;
 	data.b = color.b / 255.0;
 	data.a = 0.01;  // discard threshold
 
-	if (bold_width < 0.01) {
+	if (bold_width < 0.01f) {
 		run_copy_shader(&blend_rmap_color_shader.s, dst, glyph, &data);
+	} else if (cached_dilated) {
+		run_copy_shader(&blend_rmap_color_shader.s, dst, cached_dilated, &data);
 	} else {
-		data.threshold = bold_width;
+		// the dilation radius is measured in glyph texels
+		data.threshold = bold_width * gss;
 		run_copy_shader(&dilate_shader.s, dst, glyph, &data);
 	}
 
@@ -1368,13 +1542,16 @@ void gfx_copy_stretch_blend_straight_alpha(Texture *dst, int dx, int dy, int dw,
 	if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
 		return;
 
+	int dss = TEX_SS(dst);
 	Texture under = {0};
-	gfx_init_texture_blank(&under, dw, dh);
+	gfx_init_texture_blank(&under, dw * dss, dh * dss);
+	under.ss = dss;
 	gfx_copy_with_alpha_map(&under, 0, 0, dst, dx, dy, dw, dh);
 
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
 	struct copy_data data = STRETCH_DATA(dx, dy, dw, dh, sx, sy, sw, sh);
 	data.dst_texture = under.handle;
+	data.dst_ss = dss;
 	run_copy_shader(&copy_straight_alpha_shader, dst, src, &data);
 	gfx_delete_texture(&under);
 	restore_blend_mode();
