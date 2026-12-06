@@ -15,6 +15,7 @@
  */
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -32,7 +33,9 @@
 #ifdef _WIN32
 #include <Windows.h>
 #include <direct.h>
+#include <io.h>
 #elif !defined(__SWITCH__)
+#include <fcntl.h>
 #include <libgen.h>
 #endif
 
@@ -81,6 +84,29 @@ static char *normalize_to_nfc(const char *str)
 }
 
 #endif
+
+static _Atomic uint64_t g_file_mutation_gen = 1;
+
+uint64_t file_mutation_gen(void)
+{
+	return atomic_load_explicit(&g_file_mutation_gen, memory_order_acquire);
+}
+
+void file_note_fs_mutation(void)
+{
+	atomic_fetch_add_explicit(&g_file_mutation_gen, 1, memory_order_release);
+}
+
+static inline bool mode_mutates_fs(const char *mode)
+{
+	if (!mode)
+		return false;
+	for (const char *p = mode; *p; p++) {
+		if (*p == 'w' || *p == 'a' || *p == '+')
+			return true;
+	}
+	return false;
+}
 
 #ifdef _WIN32
 static int make_dir(const char *path, possibly_unused int mode)
@@ -140,6 +166,8 @@ int remove_utf8(const char *path)
 	wchar_t *wpath = utf8_to_wchar(path);
 	int r = _wremove(wpath);
 	free(wpath);
+	if (r == 0)
+		file_note_fs_mutation();
 	return r;
 }
 
@@ -148,6 +176,8 @@ int rmdir_utf8(const char *path)
 	wchar_t *wpath = utf8_to_wchar(path);
 	int r = _wrmdir(wpath);
 	free(wpath);
+	if (r == 0)
+		file_note_fs_mutation();
 	return r;
 }
 
@@ -159,6 +189,8 @@ FILE *file_open_utf8(const char *path, const char *mode)
 
 	FILE *f = _wfopen(wpath, wmode);
 	free(wpath);
+	if (f && mode_mutates_fs(mode))
+		file_note_fs_mutation();
 	return f;
 }
 
@@ -246,17 +278,26 @@ char *realpath_utf8(const char *upath)
 
 int remove_utf8(const char *path)
 {
-	return remove(path);
+	int r = remove(path);
+	if (r == 0)
+		file_note_fs_mutation();
+	return r;
 }
 
 int rmdir_utf8(const char *path)
 {
-	return rmdir(path);
+	int r = rmdir(path);
+	if (r == 0)
+		file_note_fs_mutation();
+	return r;
 }
 
 FILE *file_open_utf8(const char *path, const char *mode)
 {
-	return fopen(path, mode);
+	FILE *f = fopen(path, mode);
+	if (f && mode_mutates_fs(mode))
+		file_note_fs_mutation();
+	return f;
 }
 
 #ifdef __SWITCH__
@@ -368,14 +409,76 @@ void *file_read(const char *path, size_t *len_out)
 
 bool file_write(const char *path, uint8_t *data, size_t data_size)
 {
-	FILE *fp = file_open_utf8(path, "wb");
-	if (!fp)
+	if (!path)
 		return false;
-	int r = data_size == 0 ? 1 : (int)fwrite(data, data_size, 1, fp);
-	int tmp = errno;
-	fclose(fp);
-	errno = tmp;
-	return r == 1;
+	size_t plen = strlen(path);
+	char *tmp_path = xmalloc(plen + 40);
+#ifdef _WIN32
+	snprintf(tmp_path, plen + 40, "%s.tmp", path);
+#else
+	static atomic_uint s_tmp_seq = 0;
+	unsigned seq = atomic_fetch_add(&s_tmp_seq, 1u);
+	snprintf(tmp_path, plen + 40, "%s.tmp.%d.%u", path, (int)getpid(), seq);
+#endif
+	FILE *fp = file_open_utf8(tmp_path, "wb");
+	if (!fp) {
+		free(tmp_path);
+		return false;
+	}
+	bool ok = (data_size == 0) || (fwrite(data, data_size, 1, fp) == 1);
+	if (ok && fflush(fp) != 0)
+		ok = false;
+#ifdef _WIN32
+	if (ok && _commit(_fileno(fp)) != 0)
+		ok = false;
+#else
+	if (ok && fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS)
+		ok = false;
+#endif
+	int saved_err = errno;
+	if (fclose(fp) != 0) {
+		ok = false;
+		saved_err = errno;
+	}
+	if (!ok) {
+		remove_utf8(tmp_path);
+		free(tmp_path);
+		errno = saved_err;
+		return false;
+	}
+#ifdef _WIN32
+	wchar_t *wtmp = utf8_to_wchar(tmp_path);
+	wchar_t *wpath = utf8_to_wchar(path);
+	remove_utf8(path);
+	int rc = _wrename(wtmp, wpath);
+	saved_err = errno;
+	free(wtmp);
+	free(wpath);
+#else
+	int rc = rename(tmp_path, path);
+	saved_err = errno;
+#endif
+	if (rc != 0) {
+		remove_utf8(tmp_path);
+		free(tmp_path);
+		errno = saved_err;
+		return false;
+	}
+#if !defined(_WIN32) && !defined(__SWITCH__)
+	char *p_copy = xstrdup(path);
+	char *parent = path_dirname(p_copy);
+	if (parent && parent[0]) {
+		int dfd = open(parent, O_RDONLY);
+		if (dfd >= 0) {
+			(void)fsync(dfd);
+			close(dfd);
+		}
+	}
+	free(p_copy);
+#endif
+	file_note_fs_mutation();
+	free(tmp_path);
+	return true;
 }
 
 bool file_copy(const char *src, const char *dst)
@@ -555,14 +658,20 @@ int mkdir_p(const char *path)
 	if (slash && slash > _path && slash[-1] == ':')
 		p = slash + 1;
 #endif
+	bool created = false;
 	for (; *p; p++) {
 		if (*p == '/') {
 			// Temporarily truncate
 			*p = '\0';
 
 			if (make_dir(_path, mode) != 0) {
-				if (errno != EEXIST)
+				if (errno != EEXIST) {
+					if (created)
+						file_note_fs_mutation();
 					return -1;
+				}
+			} else {
+				created = true;
 			}
 
 			*p = '/';
@@ -570,9 +679,16 @@ int mkdir_p(const char *path)
 	}
 
 	if (make_dir(_path, mode) != 0) {
-		if (errno != EEXIST)
+		if (errno != EEXIST) {
+			if (created)
+				file_note_fs_mutation();
 			return -1;
+		}
+	} else {
+		created = true;
 	}
 
+	if (created)
+		file_note_fs_mutation();
 	return 0;
 }

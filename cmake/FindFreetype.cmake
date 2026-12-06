@@ -3,6 +3,10 @@ if (NOT TARGET Freetype::Freetype)
 endif()
 if (NOT TARGET Freetype::Freetype)
   include(FetchContent)
+  set(FT_DISABLE_PNG ON CACHE BOOL "Disable use of system libpng" FORCE)
+  set(FT_DISABLE_HARFBUZZ ON CACHE BOOL "Disable use of harfbuzz" FORCE)
+  set(FT_DISABLE_BROTLI ON CACHE BOOL "Disable use of brotli" FORCE)
+  set(FT_DISABLE_BZIP2 ON CACHE BOOL "Disable use of bzip2" FORCE)
   FetchContent_Declare(
     freetype
     GIT_REPOSITORY https://github.com/freetype/freetype.git

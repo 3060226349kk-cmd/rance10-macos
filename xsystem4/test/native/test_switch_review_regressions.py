@@ -522,6 +522,7 @@ int main(void)
     def test_picker_reopens_only_for_reported_startup_failure(self):
         launcher = "../cmake/switch/launcher.c"
         setter = extract_function(launcher, "alicehub_switch_set_launch_error")
+        exit_romfs = extract_function(launcher, "exit_romfs")
         main = extract_function(launcher, "standalone_main")
         self.run_c(r"""
 #include <assert.h>
@@ -534,6 +535,7 @@ int main(void)
 #define HUB_PATH_SIZE 512
 typedef struct { int unused; } Picker;
 static char launch_error[512];
+static bool romfs_mounted;
 static bool report_error;
 static int selections, mounts, unmounts, quits;
 static int romfsInit(void) { ++mounts; return 0; }
@@ -559,11 +561,11 @@ static bool choose_game(Picker *picker, char *game, char *target, bool *uses_dsr
     return false;
 }
 static void SDL_Quit(void) { ++quits; }
-""" + setter + r"""
+""" + exit_romfs + setter + r"""
 static int launch_game(const char *game, char *target, char *save)
 {
     (void)game; (void)target; (void)save;
-    romfsExit();
+    exit_romfs();
     if (report_error)
         alicehub_switch_set_launch_error("Bad scenario disk");
     return 1;
@@ -690,7 +692,7 @@ int main(void)
         gameplay = extract_function("src/input.c", "void handle_events")
         window_only = extract_function("src/input.c", "void handle_window_events")
         self.assertRegex(gameplay, r"while \(SDL_PollEvent\(&e\)\) \{\s*"
-                         r"#ifdef __SWITCH__\s*"
+                         r"#(?:ifdef __SWITCH__|if defined\(ALICEHUB_CONTROLS\) \|\| defined\(__SWITCH__\))\s*"
                          r"if \(switch_controls_gl_touch_event\(&e, sdl.window, &redraw_switch_controls\)\)\s*"
                          r"continue;\s*#endif\s*switch")
         self.assertNotIn("switch_controls_gl_touch_event", window_only)
@@ -702,7 +704,7 @@ int main(void)
         self.assertRegex(touch, r"held = held_touch_buttons\(\);\s*"
                          r"bool handled = switch_controls_touch\(event\);\s*"
                          r"\*redraw \|= held != held_touch_buttons\(\);")
-        self.assertRegex(gameplay, r"\}\s*#ifdef __SWITCH__\s*"
+        self.assertRegex(gameplay, r"\}\s*#(?:ifdef __SWITCH__|if defined\(ALICEHUB_CONTROLS\) \|\| defined\(__SWITCH__\))\s*"
                          r"if \(redraw_switch_controls\) \{\s*gfx_swap\(\);\s*"
                          r"did_swap = true;\s*\}\s*#endif\s*finish_event_drain")
 
@@ -833,6 +835,117 @@ int main(void)
         assert(slot && fgetc(slot) == 'A' + i && fclose(slot) == 0);
     }
     fclose(descriptor);
+}
+""")
+
+
+    def test_picker_falls_back_to_sd_and_shared_fonts_when_romfs_empty(self):
+        fonts = "\n".join(extract_function("../cmake/switch/picker_renderer.h", name)
+                          for name in ("picker_load_fonts", "picker_glyph"))
+        self.run_c(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define FT_LOAD_RENDER 1
+#define R_SUCCEEDED(r) ((r) == 0)
+enum { PlServiceType_User, PlSharedFontType_Total = 6 };
+typedef uint32_t u32;
+typedef int FT_Library;
+typedef struct { u32 codepoint; } Glyph, *FT_GlyphSlot;
+typedef struct { FT_GlyphSlot glyph; u32 first, last; } Face, *FT_Face;
+typedef struct { const unsigned char *address; int size; } PlFontData;
+typedef struct {
+    FT_Library library;
+    FT_Face bundled[2], shared[PlSharedFontType_Total];
+    unsigned char *fallback_data;
+    bool shared_attempted, shared_open;
+    int text_size;
+} Picker;
+static Glyph glyph;
+static Face sd_primary = { &glyph, 'A', 'Z' };
+static Face sd_hana = { &glyph, 0x4e00, 0x9fff };
+static Face shared[PlSharedFontType_Total];
+static bool allow_sd;
+static bool allow_shared;
+static int FT_Init_FreeType(FT_Library *library) { *library = 1; return 0; }
+static int FT_Set_Pixel_Sizes(FT_Face face, int width, int height)
+{
+    assert(face && !width && height == 24);
+    return 0;
+}
+static int FT_New_Face(FT_Library library, const char *path, int index, FT_Face *face)
+{
+    assert(library == 1 && index == 0);
+    if (!allow_sd)
+        return 1;
+    if (!strcmp(path, "sdmc:/switch/alicehub/assets/fonts/MTLc3m.ttf")) {
+        *face = &sd_primary;
+        return 0;
+    }
+    if (!strcmp(path, "sdmc:/switch/alicehub/assets/fonts/HanaMinA.ttf")) {
+        *face = &sd_hana;
+        return 0;
+    }
+    return 1;
+}
+static int FT_New_Memory_Face(FT_Library library, const unsigned char *data, int size,
+                              int index, FT_Face *face)
+{
+    assert(library == 1 && index == 0 && size == 1 && *data < PlSharedFontType_Total);
+    shared[*data] = (Face){ &glyph, 0x10000 + *data, 0x10000 + *data };
+    *face = &shared[*data];
+    return 0;
+}
+static int FT_Get_Char_Index(FT_Face face, u32 cp)
+{
+    return (face->first <= cp && cp <= face->last) || cp == '?';
+}
+static int FT_Load_Char(FT_Face face, u32 cp, int flags)
+{
+    assert(face && flags == FT_LOAD_RENDER && FT_Get_Char_Index(face, cp));
+    face->glyph->codepoint = cp;
+    return 0;
+}
+static int plInitialize(int service)
+{
+    assert(service == PlServiceType_User);
+    return allow_shared ? 0 : 1;
+}
+static int plGetSharedFontByType(PlFontData *font, int type)
+{
+    static const unsigned char ids[] = { 0, 1, 2, 3, 4, 5 };
+    *font = (PlFontData){ &ids[type], 1 };
+    return 0;
+}
+""" + fonts + r"""
+int main(void)
+{
+    /* Tier 2: SD shared fonts when romfs:/fonts/ is omitted from engine NRO */
+    allow_sd = true;
+    allow_shared = false;
+    Picker sd_picker = {0};
+    assert(picker_load_fonts(&sd_picker));
+    assert(sd_picker.bundled[0] == &sd_primary && sd_picker.bundled[1] == &sd_hana);
+    assert(picker_glyph(&sd_picker, 'A')->codepoint == 'A');
+    assert(picker_glyph(&sd_picker, 0x7231)->codepoint == 0x7231);
+
+    /* Tier 3: standalone engine NRO without romfs or SD fonts falls back to Switch shared fonts */
+    allow_sd = false;
+    allow_shared = true;
+    Picker standalone = {0};
+    assert(picker_load_fonts(&standalone));
+    assert(!standalone.bundled[0] && !standalone.bundled[1]);
+    assert(picker_glyph(&standalone, 0x10000)->codepoint == 0x10000);
+    /* Missing codepoint '?' fallback must not dereference NULL bundled[0] */
+    assert(picker_glyph(&standalone, 0x22222)->codepoint == '?');
+
+    /* All tiers absent => clean failure */
+    allow_shared = false;
+    Picker none = {0};
+    assert(!picker_load_fonts(&none));
+    return 0;
 }
 """)
 

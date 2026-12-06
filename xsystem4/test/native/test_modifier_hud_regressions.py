@@ -19,15 +19,19 @@ R02_ACTION_HARNESS = r"""
 enum { STRUCT_PAGE, ARRAY_PAGE, AIN_ARRAY_INT };
 struct page { int nr_vars; union { int i; } values[15]; };
 static struct page characters = { 2, {{0}, {1}} }, character = { 15, {{0}, {1}, {0}, {0}, {1}} };
+static struct page frg_arr = { 4, {{0}, {5}, {0}, {0}} };
 static struct { struct page *page; } heap[] = {{0}};
 static pthread_mutex_t g_mod_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool s_r02_compatible = true, s_r02_applying, g_has_r02_lock_mask_init;
 static int g_r02_lock_mask, g_live_lock_mask, s_r02_chara_type;
+static int g_r02_encount_rate = 100, s_r02_encount_accum = 0, s_r02_held_frg1 = 0;
+static bool s_r02_encount_trigger_once = false, s_r02_encount_force_rnd = false;
 static int s_r02_gold_glob = -1, s_r02_karma_glob = -1;
 static int s_r02_item_world = -1, s_r02_item_tree = -1, s_r02_item_potion = -1;
 static int s_r02_item_candy = -1, s_r02_item_light = -1, s_r02_item_rope = -1;
 static bool vm_globals_ready(void) { return true; }
 static struct page *r02_get_cd_array(void) { return &characters; }
+static struct page *r02_get_frg_page(void) { return &frg_arr; }
 static bool r02_is_in_game(struct page *page) { return page == &characters; }
 static void r02_unlock_all_gallery(void) { assert(false); }
 static void persist_modifier_config_from_native(int mask) { assert(false); }
@@ -55,7 +59,7 @@ HARNESS = r"""
 #include <stdint.h>
 #include <string.h>
 
-typedef union vm_value { int i; } value;
+typedef union vm_value { int i; float f; } value;
 enum { ARRAY_PAGE = 1, STRUCT_PAGE, DELEGATE_PAGE };
 struct page { int type, nr_vars; struct { int rank; } array; value values[60]; };
 struct sact_sprite { bool visible; };
@@ -64,10 +68,14 @@ static struct page widget, busho, busho_id;
 static struct page battle_widgets = { ARRAY_PAGE, 1, { 1 }, {{9}} };
 static struct page card_widgets = { ARRAY_PAGE, 1, { 1 }, {{10}} };
 static struct page card_owner, card_list, card, status, delegate = { DELEGATE_PAGE };
+static struct page r08_player, r08_encount_bar, r08_globals;
 static struct sact_sprite hp = { true };
 static int s_r02_stat_sprites_glob = 1, s_r02_fn_disp_stat = 2, s_sr_fn_set_number = 3;
 static int s_sr_glob_battle_place = 4, s_sr_fn_set_battle_hp = 5, s_sr_fn_get_busho_no = 7;
 static int s_r08_battle_chara_glob = 20, s_r08_battle_chara_type = 21, s_r08_fn_update_battle_card = 22;
+static int s_r08_player_glob = 1, s_r08_player_type = 30;
+static int s_r08_encount_bar_glob = 2, s_r08_encount_bar_type = 31;
+static int s_r08_fn_update_encount_bar = 32, s_r08_fn_encount_bar_set_show = 33;
 static int s_r09_party_glob = 23, s_r09_party_card_type = 24, s_r09_fn_update_party_card = 25;
 static int s_r09_system_bar_delegate = 26, s_r09_fn_update_system_bar = 27;
 static bool dg_callbegin_pending, already_on_stack;
@@ -77,6 +85,8 @@ static int card_calls, card_function, unit_number;
 static bool card_visible;
 enum {
     LOCK_R08_INF_GOLD = 1, LOCK_R08_MAGNUM_MAX = 2, LOCK_R08_ALLY_FULL_HP = 4, LOCK_R08_INF_SKILLS = 8,
+    LOCK_R08_NO_ENCOUNT = 16,
+    R08_REFRESH_CARDS = 1, R08_REFRESH_ENCOUNT_BAR = 2,
     LOCK_R09_INF_RESOURCES = 1, LOCK_R09_ALLY_GOD = 2, LOCK_R09_INF_ACTION = 4,
     R09_REFRESH_CARDS = 1, R09_REFRESH_SYSTEM_BAR = 2,
 };
@@ -87,7 +97,7 @@ static struct page character_indices = { ARRAY_PAGE, 2, {1}, {{10}, {10}} };
 static struct page party_indices = { ARRAY_PAGE, 2, {1}, {{0}, {1}} };
 static struct page resources = { ARRAY_PAGE, 4, {1} };
 static struct page params = { ARRAY_PAGE, 22, {1} };
-static struct { struct page *page; } heap[] = {{0}};
+static struct { struct page *page; } heap[] = {{&r08_globals}};
 static bool vm_globals_ready(void) { return true; }
 static struct page *r08_get_c_array(void) { return &character_indices; }
 static struct page *r08_get_pt_array(int idx) { return &party_indices; }
@@ -164,6 +174,8 @@ static void vm_dd_call_void_0(int fno, int slot) {
     ++card_calls;
 }
 static struct page *r03_checked_page(int slot, int type, int subtype, int vars) {
+    if (slot == 11 && type == STRUCT_PAGE && subtype == 30) return &r08_player;
+    if (slot == 12 && type == STRUCT_PAGE && subtype == 31) return &r08_encount_bar;
     assert(slot == 10 && type == STRUCT_PAGE && (subtype == 21 || subtype == 24 || subtype == 28 || subtype == 29));
     return &card;
 }
@@ -173,12 +185,38 @@ static struct page *sr_get_chara_page(int faction, int index) {
 }
 static bool scene_is_dirty, dirty_on_swap;
 static int rendered;
+static uint32_t fake_ticks = 100;
+static int idle_sleeps = 0;
+static uint32_t last_idle_sleep_ms = 0;
+enum { VK_CONTROL = 0x11 };
+struct ain { bool has_update_view; };
+static struct ain ain_without_uv = { false }, ain_with_uv = { true };
+static struct ain *ain = &ain_without_uv;
+static const struct ain *s_update_view_ain = NULL;
+static bool s_update_view_present = false;
+static uint32_t s_last_update_ms = 0;
+static bool s_has_last_update = false;
+static bool fake_over_fps_sleep = true;
+static bool fake_msg_skipping = false;
+static bool fake_ctrl_down = false;
+static int ain_get_library(struct ain *a, const char *name) {
+    return (a && a->has_update_view && !strcmp(name, "SystemService")) ? 0 : -1;
+}
+static int ain_get_library_function(struct ain *a, int lib, const char *name) {
+    return (a && a->has_update_view && lib == 0 && !strcmp(name, "UpdateView")) ? 0 : -1;
+}
+static bool StoatSpriteEngine_SYSTEM_GetConfigOverFrameRateSleep(void) { return fake_over_fps_sleep; }
+static bool StoatSpriteEngine_SYSTEM_GetReadMessageSkipping(void) { return fake_msg_skipping; }
+static bool key_is_down(int code) { return code == VK_CONTROL && fake_ctrl_down; }
+static void gfx_idle_frame_sleep(uint32_t ms) { ++idle_sleeps; last_idle_sleep_ms = ms; fake_ticks += ms; }
 static void handle_events(void) {}
 static void sprite_call_plugins(void) {}
 static void scene_render(void) { ++rendered; }
 static void modifier_on_frame(void) { scene_is_dirty |= dirty_on_swap; }
 static void gfx_swap(void) { modifier_on_frame(); }
-static uint32_t SDL_GetTicks(void) { return 100; }
+static void gfx_mark_frame_presented(void) {}
+static void gfx_clear_frame_presented(void) {}
+static uint32_t SDL_GetTicks(void) { return fake_ticks; }
 
 %s
 
@@ -220,10 +258,19 @@ int main(void) {
 
     scene_is_dirty = dirty_on_swap = true;
     sact_Update();
-    assert(rendered == 1 && scene_is_dirty);
+    assert(rendered == 1 && scene_is_dirty && idle_sleeps == 0);
     dirty_on_swap = false;
     sact_Update();
-    assert(rendered == 2 && !scene_is_dirty);
+    assert(rendered == 2 && !scene_is_dirty && idle_sleeps == 0);
+    /* Clean frame without SystemService.UpdateView must pace to ~60fps via gfx_idle_frame_sleep. */
+    fake_ticks += 3;
+    sact_Update();
+    assert(idle_sleeps == 1 && last_idle_sleep_ms == 13);
+    /* Games that import SystemService.UpdateView must NEVER sleep inside sact_Update. */
+    ain = &ain_with_uv;
+    fake_ticks += 2;
+    sact_Update();
+    assert(idle_sleeps == 1);
 
     r08_refresh_battle_cards();
     r09_refresh_party_cards();
@@ -246,9 +293,26 @@ int main(void) {
 
     card.values[19].i = 12;
     card.values[20].i = 355;
-    assert(vm_enforce_r08_locks(LOCK_R08_ALLY_FULL_HP));
+    assert(vm_enforce_r08_locks(LOCK_R08_ALLY_FULL_HP) == R08_REFRESH_CARDS);
     assert(card.values[19].i == 355);
-    assert(!vm_enforce_r08_locks(LOCK_R08_ALLY_FULL_HP));
+    assert(vm_enforce_r08_locks(LOCK_R08_ALLY_FULL_HP) == 0);
+    r08_globals.values[1].i = 11;
+    r08_globals.values[2].i = 12;
+    r08_player.values[11].i = 1;
+    r08_player.values[13].f = 18.5f;
+    r08_player.values[14].f = 2.0f;
+    r08_player.values[15].i = 1;
+    r08_encount_bar.values[3].i = 10;
+    r08_encount_bar.values[5].f = 18.5f;
+    r08_encount_bar.values[7].i = 1;
+    assert(vm_enforce_r08_locks(LOCK_R08_NO_ENCOUNT) == R08_REFRESH_ENCOUNT_BAR);
+    assert(r08_player.values[11].i == 0 && r08_player.values[13].f == 0.0f
+           && r08_player.values[14].f == 0.0f && r08_player.values[15].i == 0);
+    /* Still requests bar refresh while HUD gauge shows non-zero/red, then stops once cleared. */
+    assert(vm_enforce_r08_locks(LOCK_R08_NO_ENCOUNT) == R08_REFRESH_ENCOUNT_BAR);
+    r08_encount_bar.values[5].f = 0.0f;
+    r08_encount_bar.values[7].i = 0;
+    assert(vm_enforce_r08_locks(LOCK_R08_NO_ENCOUNT) == 0);
     params.values[10].i = 20;
     params.values[11].i = 55;
     assert(vm_enforce_r09_locks(LOCK_R09_ALLY_GOD | LOCK_R09_INF_RESOURCES)
@@ -282,7 +346,7 @@ class ModifierHudTests(unittest.TestCase):
                 "r08_refresh_battle_cards", "r09_refresh_party_cards", "r09_refresh_system_bar",
                 "vm_enforce_r08_locks", "vm_enforce_r09_locks",
             )
-        ) + "\n" + extract_function("src/hll/SACT2.c", "sact_Update")
+        ) + "\n" + extract_function("src/hll/SACT2.c", "sact_ain_has_update_view") + "\n" + extract_function("src/hll/SACT2.c", "sact_Update")
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "hud.c"
             binary = Path(tmp) / "hud"

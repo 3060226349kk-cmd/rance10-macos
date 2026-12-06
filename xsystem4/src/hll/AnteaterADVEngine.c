@@ -15,6 +15,11 @@
  */
 
 #include <assert.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "system4/little_endian.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 
@@ -129,15 +134,21 @@ void ADVLogList_AddNewLine(void)
 	log->lines[log->nr_lines++] = make_string("", 0);
 }
 
-void ADVLogList_AddNewPage(void)
+static void advlog_push_new_page(void)
 {
-	if (!enabled) return;
+	ensure_log();
 	log_last = (log_last + 1) % LOG_BUFFER_SIZE;
 	if (log_last == log_first) {
 		free_log(&logs[log_first]);
 		log_first = (log_first + 1) % LOG_BUFFER_SIZE;
 	}
 	init_log(&logs[log_last]);
+}
+
+void ADVLogList_AddNewPage(void)
+{
+	if (!enabled) return;
+	advlog_push_new_page();
 }
 
 void ADVLogList_AddVoice(int voice_no)
@@ -240,7 +251,7 @@ int ADVLogList_GetADVLogVoiceLast(int log_no)
 {
 	struct adv_log *log = log_entry(log_no);
 	unsigned nr_voices = log->nr_voices;
-	if (!nr_voices)
+	if (!nr_voices || !log->voices)
 		return 0;
 	return log->voices[nr_voices - 1];
 }
@@ -284,7 +295,7 @@ bool ADVLogList_Save(struct page **iarray)
 			}
 		}
 	}
-	iarray_write(&b, 1);
+	iarray_write(&b, enabled ? 1 : 0);
 
 	// write integers into caller array variable
 	if (*iarray) {
@@ -296,72 +307,372 @@ bool ADVLogList_Save(struct page **iarray)
 	return true;
 }
 
+struct adl_bin_reader {
+	const uint8_t *data;
+	size_t size;
+	size_t pos;
+	bool error;
+};
+
+static uint8_t adl_bin_read_u8(struct adl_bin_reader *r)
+{
+	if (r->error || r->pos >= r->size) {
+		r->error = true;
+		return 0;
+	}
+	return r->data[r->pos++];
+}
+
+static int32_t adl_bin_read_i32(struct adl_bin_reader *r)
+{
+	if (r->error || r->size - r->pos < 4) {
+		r->error = true;
+		return 0;
+	}
+	int32_t v = (int32_t)LittleEndian_getDW(r->data, r->pos);
+	r->pos += 4;
+	return v;
+}
+
+static struct string *adl_bin_read_cstr(struct adl_bin_reader *r, bool alloc)
+{
+	if (r->error || r->pos >= r->size) {
+		r->error = true;
+		return NULL;
+	}
+	const uint8_t *start = r->data + r->pos;
+	const uint8_t *end = memchr(start, 0, r->size - r->pos);
+	if (!end) {
+		r->error = true;
+		return NULL;
+	}
+	size_t len = (size_t)(end - start);
+	r->pos += len + 1;
+	if (!alloc)
+		return NULL;
+	return make_string((const char *)start, len);
+}
+
+static bool adl_bin_skip_entry(struct adl_bin_reader *r, int version)
+{
+	int32_t nr_lines = adl_bin_read_i32(r);
+	if (r->error || nr_lines < 0 || nr_lines > 10000) {
+		r->error = true;
+		return false;
+	}
+	for (int32_t j = 0; j < nr_lines; j++) {
+		adl_bin_read_cstr(r, false);
+		if (r->error)
+			return false;
+	}
+	int32_t nr_voices = adl_bin_read_i32(r);
+	if (r->error || nr_voices < 0 || nr_voices > 10000) {
+		r->error = true;
+		return false;
+	}
+	if (version == 1) {
+		for (int32_t j = 0; j < nr_voices; j++) {
+			adl_bin_read_cstr(r, false);
+			if (r->error)
+				return false;
+		}
+	} else {
+		if ((size_t)nr_voices > (r->size - r->pos) / 4) {
+			r->error = true;
+			return false;
+		}
+		r->pos += (size_t)nr_voices * 4;
+	}
+	return true;
+}
+
+/* Native PC AnteaterADVEngine.dll / Rance03.exe packed binary "ADL\0" format:
+ *   4B "ADL\0", i32 version (0=int voices, 1=cstr voices), i32 count,
+ *   count * (i32 nr_lines, cstr[nr_lines], i32 nr_voices, voice[nr_voices]),
+ *   u8 enabled, [i32 extra (required in v1, optional in v0)], 0..3 pad bytes.
+ */
+static bool load_native_adv_log(struct page *data)
+{
+	if (!data || data->type != ARRAY_PAGE || data->array.rank != 1)
+		return false;
+	if (data->a_type != AIN_ARRAY_INT
+			&& (data->a_type != AIN_ARRAY || data->array.element_type.data != AIN_INT))
+		return false;
+	if (data->nr_vars < 4 || data->nr_vars > INT_MAX / 4)
+		return false;
+	if ((uint32_t)data->values[0].i != 0x004c4441u) /* "ADL\0" */
+		return false;
+
+	size_t raw_size = (size_t)data->nr_vars * 4;
+	uint8_t *raw = malloc(raw_size);
+	if (!raw)
+		return false;
+	for (int i = 0; i < data->nr_vars; i++)
+		LittleEndian_putDW(raw, (size_t)i * 4, (uint32_t)data->values[i].i);
+
+	/* Pass 1: validate entire stream before mutating live log state */
+	struct adl_bin_reader r = { .data = raw, .size = raw_size, .pos = 4, .error = false };
+	int32_t version = adl_bin_read_i32(&r);
+	int32_t nr_pages = adl_bin_read_i32(&r);
+	if (r.error || (version != 0 && version != 1) || nr_pages < 0 || nr_pages > 10000) {
+		free(raw);
+		return false;
+	}
+	for (int32_t i = 0; i < nr_pages; i++) {
+		if (!adl_bin_skip_entry(&r, version)) {
+			free(raw);
+			return false;
+		}
+	}
+	uint8_t enabled_byte = adl_bin_read_u8(&r);
+	if (r.error || enabled_byte > 1) {
+		free(raw);
+		return false;
+	}
+	if (version == 1) {
+		(void)adl_bin_read_i32(&r);
+		if (r.error || r.size - r.pos >= 4) {
+			free(raw);
+			return false;
+		}
+	} else {
+		size_t rem = r.size - r.pos;
+		if (rem >= 8) {
+			free(raw);
+			return false;
+		}
+	}
+
+	/* Pass 2: populate log circular buffer (keeping up to LOG_BUFFER_SIZE most recent) */
+	ADVLogList_Clear();
+	enabled = (enabled_byte == 1);
+
+	if (nr_pages == 0) {
+		ensure_log();
+		free(raw);
+		return true;
+	}
+
+	struct adl_bin_reader r2 = { .data = raw, .size = raw_size, .pos = 12, .error = false };
+	int32_t skip = nr_pages > LOG_BUFFER_SIZE ? nr_pages - LOG_BUFFER_SIZE : 0;
+	for (int32_t i = 0; i < skip; i++)
+		adl_bin_skip_entry(&r2, version);
+
+	int32_t keep = nr_pages - skip;
+	logs = xcalloc(LOG_BUFFER_SIZE, sizeof(struct adv_log));
+	log_first = 0;
+	log_last = (unsigned)(keep - 1);
+
+	for (int32_t i = 0; i < keep; i++) {
+		struct adv_log *log = &logs[i];
+		int32_t nr_lines = adl_bin_read_i32(&r2);
+		if (nr_lines == 0) {
+			init_log(log);
+		} else {
+			log->lines = xcalloc((size_t)nr_lines, sizeof(struct string*));
+			for (int32_t j = 0; j < nr_lines; j++)
+				log->lines[j] = adl_bin_read_cstr(&r2, true);
+			log->nr_lines = (unsigned)nr_lines;
+		}
+
+		int32_t nr_voices = adl_bin_read_i32(&r2);
+		if (nr_voices > 0) {
+			if (version == 1) {
+				if (adv_string_voices) {
+					log->voice_names = xcalloc((size_t)nr_voices, sizeof(struct string*));
+					for (int32_t j = 0; j < nr_voices; j++)
+						log->voice_names[j] = adl_bin_read_cstr(&r2, true);
+				} else {
+					log->voices = xcalloc((size_t)nr_voices, sizeof(int));
+					for (int32_t j = 0; j < nr_voices; j++) {
+						struct string *vs = adl_bin_read_cstr(&r2, true);
+						log->voices[j] = vs ? atoi(vs->text) : 0;
+						if (vs)
+							free_string(vs);
+					}
+				}
+			} else {
+				if (adv_string_voices) {
+					log->voice_names = xcalloc((size_t)nr_voices, sizeof(struct string*));
+					for (int32_t j = 0; j < nr_voices; j++) {
+						int32_t vno = adl_bin_read_i32(&r2);
+						char buf[32];
+						int n = vno ? snprintf(buf, sizeof(buf), "%d", vno) : 0;
+						log->voice_names[j] = make_string(buf, n > 0 ? (size_t)n : 0);
+					}
+				} else {
+					log->voices = xcalloc((size_t)nr_voices, sizeof(int));
+					for (int32_t j = 0; j < nr_voices; j++)
+						log->voices[j] = adl_bin_read_i32(&r2);
+				}
+			}
+			log->nr_voices = (unsigned)nr_voices;
+		}
+	}
+
+	free(raw);
+	return true;
+}
+
+static bool advlog_skip_unpacked_string(struct iarray_reader *r)
+{
+	while (iarray_read(r) != 0) {
+		if (r->error)
+			return false;
+	}
+	return !r->error;
+}
+
+static bool advlog_validate_unpacked(struct page *data, int version, bool single_voice,
+		int *nr_pages_out, bool *enabled_out)
+{
+	struct iarray_reader r;
+	if (!iarray_init_reader(&r, data, "ADL"))
+		return false;
+	if (iarray_read(&r) != version || r.error)
+		return false;
+	int nr_pages = iarray_read(&r);
+	if (r.error || nr_pages < 0 || nr_pages > 10000)
+		return false;
+	for (int i = 0; i < nr_pages; i++) {
+		int nr_lines = iarray_read(&r);
+		if (r.error || nr_lines < 0 || nr_lines > 10000)
+			return false;
+		for (int j = 0; j < nr_lines; j++) {
+			if (!advlog_skip_unpacked_string(&r))
+				return false;
+		}
+		if (single_voice) {
+			/* Rance 02 StoatSpriteEngine: single i32 voice_no per entry */
+			(void)iarray_read(&r);
+			if (r.error)
+				return false;
+		} else {
+			int nr_voices = iarray_read(&r);
+			if (r.error || nr_voices < 0 || nr_voices > 10000)
+				return false;
+			if (version == 2) {
+				for (int j = 0; j < nr_voices; j++) {
+					if (!advlog_skip_unpacked_string(&r))
+						return false;
+				}
+			} else {
+				for (int j = 0; j < nr_voices; j++) {
+					(void)iarray_read(&r);
+					if (r.error)
+						return false;
+				}
+			}
+		}
+	}
+	int en = iarray_read(&r);
+	if (r.error || (en != 0 && en != 1))
+		return false;
+	/* Rance 01 / Rance 09 append an extra i32 m_nCurrentWindow after enabled */
+	if (!iarray_end(&r)) {
+		(void)iarray_read(&r);
+		if (r.error || !iarray_end(&r))
+			return false;
+	}
+	*nr_pages_out = nr_pages;
+	*enabled_out = (en != 0);
+	return true;
+}
+
 bool ADVLogList_Load(struct page **data)
 {
-	if (!(*data))
+	if (!data || !(*data))
 		return false;
-	struct iarray_reader r;
-	if (!iarray_init_reader(&r, *data, "ADL"))
-		return false;
-	int version = iarray_read(&r);
-	if (version != 0 && version != 2)
+	struct iarray_reader probe;
+	if (!iarray_init_reader(&probe, *data, "ADL"))
+		return load_native_adv_log(*data);
+	int version = iarray_read(&probe);
+	if (probe.error || (version != 0 && version != 2))
 		return false;
 
-	ADVLogList_Clear();
-
-	int nr_pages = iarray_read(&r);
-	if (nr_pages < 0 || nr_pages > 10000) {
-		WARNING("Invalid value for nr_pages: %d", nr_pages);
-		goto error;
+	int nr_pages = 0;
+	bool loaded_enabled = true;
+	bool single_voice = false;
+	if (!advlog_validate_unpacked(*data, version, false, &nr_pages, &loaded_enabled)) {
+		if (version == 0 && advlog_validate_unpacked(*data, version, true, &nr_pages, &loaded_enabled)) {
+			single_voice = true;
+		} else {
+			WARNING("Invalid unpacked ADVLogList payload (version=%d)", version);
+			return false;
+		}
 	}
 
-	// XXX: For whatever reason this function always creates a blank page 0,
-	//      and then loads the input pages after that. So a consecutive save
-	//      and load will increase all page numbers by 1.
-	ensure_log();
+	/* Pass 2: validated stream -> mutate live log cleanly without blank page 0 */
+	struct iarray_reader r;
+	iarray_init_reader(&r, *data, "ADL");
+	(void)iarray_read(&r); /* version */
+	(void)iarray_read(&r); /* nr_pages */
 
-	for (int i = 1; i < nr_pages + 1; i++) {
-		ADVLogList_AddNewPage();
-		struct adv_log *log = current_log();
+	ADVLogList_Clear();
+	enabled = loaded_enabled;
+	int skip_pages = nr_pages > LOG_BUFFER_SIZE ? (nr_pages - LOG_BUFFER_SIZE) : 0;
+
+	for (int i = 0; i < nr_pages; i++) {
 		int nr_lines = iarray_read(&r);
-		if (nr_lines <= 0 || nr_lines > 10000) {
-			WARNING("Invalid value for nr_lines[%d]: %d", i, nr_lines);
-			goto error;
+		if (i < skip_pages) {
+			for (int j = 0; j < nr_lines; j++)
+				advlog_skip_unpacked_string(&r);
+			if (single_voice) {
+				(void)iarray_read(&r);
+			} else {
+				int nv = iarray_read(&r);
+				for (int j = 0; j < nv; j++) {
+					if (version == 2)
+						advlog_skip_unpacked_string(&r);
+					else
+						(void)iarray_read(&r);
+				}
+			}
+			continue;
 		}
 
+		struct adv_log *log;
+		if (!logs) {
+			ensure_log();
+			log = current_log();
+		} else {
+			advlog_push_new_page();
+			log = current_log();
+		}
 		free_log(log);
-		log->lines = xcalloc(nr_lines, sizeof(struct string*));
-		for (int j = 0; j < nr_lines; j++) {
-			log->lines[j] = iarray_read_string(&r);
-		}
-		log->nr_lines = nr_lines;
-
-		int nr_voices = iarray_read(&r);
-		if (nr_voices < 0 || nr_voices > 10000) {
-			WARNING("Invalid value for nr_voices[%d]: %d", i, nr_voices);
-			goto error;
+		if (nr_lines == 0) {
+			init_log(log);
+		} else {
+			log->lines = xcalloc((size_t)nr_lines, sizeof(struct string*));
+			for (int j = 0; j < nr_lines; j++)
+				log->lines[j] = iarray_read_string(&r);
+			log->nr_lines = (unsigned)nr_lines;
 		}
 
-		if (version == 2) {
-			log->voice_names = xcalloc(nr_voices, sizeof(struct string*));
-			for (int j = 0; j < nr_voices; j++) {
-				log->voice_names[j] = iarray_read_string(&r);
+		if (single_voice) {
+			int vno = iarray_read(&r);
+			if (vno > 0) {
+				log->voices = xcalloc(1, sizeof(int));
+				log->voices[0] = vno;
+				log->nr_voices = 1;
 			}
 		} else {
-			log->voices = xcalloc(nr_voices, sizeof(int));
-			for (int j = 0; j < nr_voices; j++) {
-				log->voices[j] = iarray_read(&r);
+			int nr_voices = iarray_read(&r);
+			if (nr_voices > 0) {
+				if (version == 2) {
+					log->voice_names = xcalloc((size_t)nr_voices, sizeof(struct string*));
+					for (int j = 0; j < nr_voices; j++)
+						log->voice_names[j] = iarray_read_string(&r);
+				} else {
+					log->voices = xcalloc((size_t)nr_voices, sizeof(int));
+					for (int j = 0; j < nr_voices; j++)
+						log->voices[j] = iarray_read(&r);
+				}
+				log->nr_voices = (unsigned)nr_voices;
 			}
 		}
-		log->nr_voices = nr_voices;
 	}
-
-	if (iarray_read(&r) != 1 || r.error)
-		goto error;
 	return true;
-error:
-	ADVLogList_Clear();
-	return false;
 }
 
 #define SCENE_BUFFER_SIZE 500  // Maximum in Rance 02
@@ -370,23 +681,24 @@ static unsigned scene_first = 0;
 static unsigned scene_last = 0;
 
 
+static int cached_scene_struct_no = -1;
+
 static int scene_struct_no(void)
 {
-	static int no = -1;
-	if (no < 0) {
+	if (cached_scene_struct_no < 0) {
 		// Game scripts compiled in Shift-JIS keep struct names in Shift-JIS even on GBK ports.
 		char *s = utf2cjk("画面保管_t", 0, false);
-		no = ain_get_struct(ain, s);
+		cached_scene_struct_no = ain_get_struct(ain, s);
 		free(s);
-		if (no < 0) {
+		if (cached_scene_struct_no < 0) {
 			s = utf2sjis("画面保管_t", 0);
-			no = ain_get_struct(ain, s);
+			cached_scene_struct_no = ain_get_struct(ain, s);
 			free(s);
 		}
-		if (no < 0)
+		if (cached_scene_struct_no < 0)
 			VM_ERROR("Missing definition for struct 画面保管_t");
 	}
-	return no;
+	return cached_scene_struct_no;
 }
 
 bool ADVSceneKeeper_AddADVScene(struct page **page)
@@ -486,24 +798,170 @@ bool ADVSceneKeeper_Save(struct page **iarray)
 	return true;
 }
 
-bool ADVSceneKeeper_Load(struct page **iarray)
+static int try_scene_struct_no(void)
 {
-	if (!(*iarray))
+	if (cached_scene_struct_no >= 0)
+		return cached_scene_struct_no;
+	if (!ain)
+		return -1;
+	char *s = utf2cjk("画面保管_t", 0, false);
+	cached_scene_struct_no = ain_get_struct(ain, s);
+	free(s);
+	if (cached_scene_struct_no < 0) {
+		s = utf2sjis("画面保管_t", 0);
+		cached_scene_struct_no = ain_get_struct(ain, s);
+		free(s);
+	}
+	return cached_scene_struct_no;
+}
+
+static bool advscene_skip_type(struct iarray_reader *r, const struct ain_type *t, int depth);
+
+static bool advscene_skip_struct(struct iarray_reader *r, int struct_no, int depth)
+{
+	if (!ain || struct_no < 0 || struct_no >= ain->nr_structures || depth > 16)
+		return false;
+	const struct ain_struct *st = &ain->structures[struct_no];
+	for (int i = 0; i < st->nr_members; i++) {
+		if (!advscene_skip_type(r, &st->members[i].type, depth + 1))
+			return false;
+	}
+	return !r->error;
+}
+
+static bool advscene_skip_type(struct iarray_reader *r, const struct ain_type *t, int depth)
+{
+	if (depth > 16 || r->error)
+		return false;
+	switch (t->data) {
+	case AIN_VOID:
+	case AIN_INT:
+	case AIN_FLOAT:
+	case AIN_BOOL:
+		(void)iarray_read(r);
+		return !r->error;
+	case AIN_STRING:
+		return advlog_skip_unpacked_string(r);
+	case AIN_STRUCT:
+		return advscene_skip_struct(r, t->struc, depth + 1);
+	case AIN_ARRAY:
+	case AIN_ARRAY_INT:
+	case AIN_ARRAY_FLOAT:
+	case AIN_ARRAY_STRING:
+	case AIN_ARRAY_STRUCT:
+	case AIN_ARRAY_BOOL: {
+		int len = iarray_read(r);
+		if (r->error || len < 0 || len > 1000000)
+			return false;
+		struct ain_type elem;
+		if (t->data == AIN_ARRAY && t->array_type) {
+			elem = *t->array_type;
+		} else {
+			elem = (struct ain_type) {
+				.data = t->rank > 1 ? t->data : array_type(t->data),
+				.struc = t->struc,
+				.rank = t->rank - 1,
+			};
+		}
+		for (int i = 0; i < len; i++) {
+			if (!advscene_skip_type(r, &elem, depth + 1))
+				return false;
+		}
+		return !r->error;
+	}
+	default:
+		return false;
+	}
+}
+
+/* Native PC AnteaterADVEngine / StoatSpriteEngine unpacked "ADS\0" v0/v3 loader:
+ *   'A','D','S',0, i32 version(0 or 3), i32 nr_scenes, nr_scenes * raw struct 画面保管_t.
+ */
+static bool load_native_adv_scenes(struct page *data)
+{
+	struct iarray_reader r;
+	if (!iarray_init_reader(&r, data, "ADS"))
+		return false;
+	int version = iarray_read(&r);
+	if (r.error || (version != 0 && version != 3))
+		return false;
+	int nr_scenes = iarray_read(&r);
+	if (r.error || nr_scenes < 0 || nr_scenes > 10000)
+		return false;
+	if (nr_scenes == 0) {
+		if (!iarray_end(&r))
+			return false;
+		ADVSceneKeeper_Clear();
+		return true;
+	}
+
+	int sno = try_scene_struct_no();
+	if (sno < 0)
 		return false;
 
+	/* Pass 1: validate all scenes against 画面保管_t and record exact [start, end) slices */
+	unsigned *starts = xmalloc((size_t)nr_scenes * sizeof(unsigned));
+	unsigned *ends = xmalloc((size_t)nr_scenes * sizeof(unsigned));
+	bool ok = true;
+	for (int i = 0; i < nr_scenes; i++) {
+		starts[i] = r.pos;
+		if (!advscene_skip_struct(&r, sno, 0)) {
+			ok = false;
+			break;
+		}
+		ends[i] = r.pos;
+	}
+	if (!ok || !iarray_end(&r) || r.error) {
+		free(starts);
+		free(ends);
+		return false;
+	}
+
+	/* Pass 2: replace live scene ring buffer with "SCN\0"-prefixed slices */
 	ADVSceneKeeper_Clear();
+	int start_offset = nr_scenes > SCENE_BUFFER_SIZE ? (nr_scenes - SCENE_BUFFER_SIZE) : 0;
+	int scenes_to_load = nr_scenes - start_offset;
+	scenes = xcalloc(SCENE_BUFFER_SIZE, sizeof(struct page*));
+	scene_first = 0;
+	scene_last = (unsigned)(scenes_to_load - 1);
+	for (int i = 0; i < scenes_to_load; i++) {
+		unsigned s0 = starts[start_offset + i];
+		unsigned s1 = ends[start_offset + i];
+		unsigned slen = s1 - s0;
+		union vm_value dim = { .i = (int)(slen + 4) };
+		struct page *p = alloc_array(1, &dim, AIN_ARRAY_INT, 0, false);
+		p->values[0].i = 'S';
+		p->values[1].i = 'C';
+		p->values[2].i = 'N';
+		p->values[3].i = 0;
+		for (unsigned k = 0; k < slen; k++)
+			p->values[4 + k].i = data->values[s0 + k].i;
+		scenes[i] = p;
+	}
+	free(starts);
+	free(ends);
+	return true;
+}
+
+bool ADVSceneKeeper_Load(struct page **iarray)
+{
+	if (!iarray || !(*iarray))
+		return false;
 
 	struct iarray_reader r;
-	iarray_init_reader(&r, *iarray, "SCS");
+	if (!iarray_init_reader(&r, *iarray, "SCS"))
+		return load_native_adv_scenes(*iarray);
 
-	if (iarray_read(&r) != 0) {
+	if (iarray_read(&r) != 0 || r.error) {
 		WARNING("Unsupported version of ADVSceneKeeper 'SCS' data");
-		goto error;
+		return false;
 	}
 
 	int nr_scenes = iarray_read(&r);
-	if (nr_scenes < 0 || nr_scenes > 10000)
-		goto error;
+	if (r.error || nr_scenes < 0 || nr_scenes > 10000)
+		return false;
+
+	ADVSceneKeeper_Clear();
 
 	if (nr_scenes == 0)
 		return true;
@@ -513,11 +971,14 @@ bool ADVSceneKeeper_Load(struct page **iarray)
 		start_offset = nr_scenes - SCENE_BUFFER_SIZE;
 	}
 
-	struct ain_type type = { .data = AIN_ARRAY_INT, .struc = 0, .rank = 0 };
+	struct ain_type type = { .data = AIN_ARRAY_INT, .struc = 0, .rank = 1 };
 	for (int i = 0; i < start_offset; i++) {
 		struct page *p = iarray_read_array(&r, &type);
-		if (r.error)
+		if (r.error) {
+			if (p)
+				free_page(p);
 			goto error;
+		}
 		free_page(p);
 	}
 
@@ -544,6 +1005,9 @@ static void AnteaterADVEngine_ModuleFini(void)
 {
 	ADVLogList_Clear();
 	ADVSceneKeeper_Clear();
+	cached_scene_struct_no = -1;
+	enabled = true;
+	adv_string_voices = false;
 }
 
 static void AnteaterADVEngine_ADVLogList_AddText_val(struct string *text)

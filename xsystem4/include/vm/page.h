@@ -125,6 +125,7 @@ enum ain_data_type variable_type(struct page *page, int varno, int *struct_type,
 void variable_set(struct page *page, int varno, enum ain_data_type type, union vm_value val);
 
 // pages
+void page_end_session(void);
 struct page *alloc_page(enum page_type type, int type_index, int nr_vars);
 void free_page(struct page *page);
 struct page *copy_page(struct page *page);
@@ -141,12 +142,15 @@ void create_struct(int no, union vm_value *var);
 enum ain_data_type array_type(enum ain_data_type type);
 struct page *alloc_array(int rank, union vm_value *dimensions, enum ain_data_type data_type, int struct_type, bool init_structs);
 struct page *realloc_array(struct page *src, int rank, union vm_value *dimensions, enum ain_data_type data_type, int struct_type, bool init_structs);
+void realloc_array_in_slot(int slot, int rank, union vm_value *dimensions, enum ain_data_type data_type, int struct_type, bool init_structs);
 int array_numof(struct page *page, int rank);
 void array_copy(struct page *dst, int dst_i, struct page *src, int src_i, int n);
 int array_fill(struct page *dst, int dst_i, int n, union vm_value v);
 struct page *array_pushback(struct page *dst, union vm_value v, enum ain_data_type data_type, int struct_type);
 struct page *array_popback(struct page *dst);
+void array_popback_in_slot(int slot);
 struct page *array_erase(struct page *page, int i, bool *success);
+void array_erase_in_slot(int slot, int i, bool *success);
 struct page *array_insert(struct page *page, int i, union vm_value v, enum ain_data_type data_type, int struct_type);
 void array_sort(struct page *page, int compare_fno, int compare_obj);
 void array_sort_mem(struct page *page, int member_no);

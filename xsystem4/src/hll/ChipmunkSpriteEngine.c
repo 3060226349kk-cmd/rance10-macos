@@ -30,13 +30,19 @@
 #include "xsystem4.h"
 #include "hll.h"
 #include "plugin.h"
+#include "vm.h"
 
 static void ChipmunkSpriteEngine_PreLink(void);
+
+static bool keep_previous_view = true;
+static bool frame_skip_all_while_msg_skip = false;
 
 static void ChipmunkSpriteEngine_ModuleFini(void)
 {
 	sact_ModuleFini();
 	CharSpriteManager_Clear();
+	keep_previous_view = true;
+	frame_skip_all_while_msg_skip = false;
 }
 
 static int ChipmunkSpriteEngine_Init(possibly_unused void *imain_system)
@@ -75,8 +81,10 @@ static int ChipmunkSpriteEngine_CG_IsExist_by_string_id(struct string *cg_no)
 	return asset_exists(ASSET_CG, atoi(cg_no->text));
 }
 
-static void set_cg_metrics(struct cg_metrics *metrics, struct page **page)
+static bool set_cg_metrics(struct cg_metrics *metrics, struct page **page)
 {
+	if (!page || !*page || (*page)->nr_vars < 7)
+		return false;
 	union vm_value *cgm = (*page)->values;
 	cgm[0].i = metrics->w;
 	cgm[1].i = metrics->h;
@@ -85,32 +93,26 @@ static void set_cg_metrics(struct cg_metrics *metrics, struct page **page)
 	cgm[4].i = metrics->has_alpha;
 	cgm[5].i = metrics->pixel_pitch;
 	cgm[6].i = metrics->alpha_pitch;
+	return true;
 }
 
 static int ChipmunkSpriteEngine_CG_GetMetrics(struct string *cg_name, struct page **page)
 {
 	struct cg_metrics metrics;
-	if (!asset_cg_get_metrics_by_name(cg_name->text, &metrics))
+	if (!cg_name || !asset_cg_get_metrics_by_name(cg_name->text, &metrics))
 		return 0;
-	set_cg_metrics(&metrics, page);
-	return 1;
+	return set_cg_metrics(&metrics, page) ? 1 : 0;
 }
 
 // XXX: Rance Quest
 static int ChipmunkSpriteEngine_CG_GetMetrics_by_string_id(struct string *cg_no, struct page **page)
 {
 	struct cg_metrics metrics;
-	if (!asset_cg_get_metrics(atoi(cg_no->text), &metrics))
+	if (!cg_no || !asset_cg_get_metrics(atoi(cg_no->text), &metrics))
 		return 0;
-	set_cg_metrics(&metrics, page);
-	return 1;
+	return set_cg_metrics(&metrics, page) ? 1 : 0;
 }
 
-HLL_WARN_UNIMPLEMENTED(0, int,  ChipmunkSpriteEngine, SP_SetBrightness, int sp_no, int brightness);
-
-HLL_WARN_UNIMPLEMENTED(0, int,  ChipmunkSpriteEngine, SP_GetBrightness, int sp_no);
-
-static bool keep_previous_view = true;
 HLL_QUIET_UNIMPLEMENTED((keep_previous_view = on, true), bool, ChipmunkSpriteEngine, KeepPreviousView_SetMode, bool on);
 HLL_QUIET_UNIMPLEMENTED(keep_previous_view, bool, ChipmunkSpriteEngine, KeepPreviousView_GetMode);
 HLL_QUIET_UNIMPLEMENTED(false, bool, ChipmunkSpriteEngine, KeepPreviousView);
@@ -122,9 +124,9 @@ static void ChipmunkSpriteEngine_Sleep(void)
 	int delta = this_time - prev_time;
 	prev_time = this_time;
 
-	if (delta >= 12)
+	if (delta < 0 || delta >= 12)
 		return;
-	SDL_Delay(12 - delta);
+	vm_sleep(12 - delta);
 }
 
 //static bool ChipmunkSpriteEngine_SP_SetCutCG(int sp_no, int cg_no, int cut_x, int cut_y, int cut_w, int cut_h);
@@ -286,7 +288,6 @@ static bool ChipmunkSpriteEngine_SP_IsSuspend(int sp_no)
 //static void ChipmunkSpriteEngine_ReleaseCombinedTexture(void);
 
 
-static bool frame_skip_all_while_msg_skip = false;
 static void ChipmunkSpriteEngine_SYSTEM_SetConfigFrameSkipAllWhileMessageSkip(bool flag)
 {
 	frame_skip_all_while_msg_skip = flag;
@@ -387,9 +388,9 @@ HLL_LIBRARY(ChipmunkSpriteEngine,
 	    HLL_TODO_EXPORT(Debug_GetFuncStack, SACT2_Debug_GetFuncStack),
 	    HLL_EXPORT(SP_GetAMapValue, sact_SP_GetAMapValue),
 	    HLL_EXPORT(SP_GetPixelValue, sact_SP_GetPixelValue),
-	    HLL_EXPORT(SP_SetBrightness, ChipmunkSpriteEngine_SP_SetBrightness),
-	    HLL_EXPORT(SP_GetBrightness, ChipmunkSpriteEngine_SP_GetBrightness),
-	    HLL_TODO_EXPORT(SP_CreateCopy, SACTDX_SP_CreateCopy),
+	    HLL_EXPORT(SP_SetBrightness, sact_SP_SetBrightness),
+	    HLL_EXPORT(SP_GetBrightness, sact_SP_GetBrightness),
+	    HLL_EXPORT(SP_CreateCopy, sact_SP_CreateCopy),
 	    HLL_EXPORT(Key_ClearFlagNoCtrl, sact_Key_ClearFlagNoCtrl),
 	    HLL_TODO_EXPORT(Key_ClearFlagOne, SACTDX_Key_ClearFlagOne),
 	    HLL_EXPORT(TRANS_Begin, sact_TRANS_Begin),

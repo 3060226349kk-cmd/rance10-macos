@@ -840,15 +840,66 @@ static bool build_draw_rect(struct parts_construction_process *cproc, struct par
 	return true;
 }
 
-#define PARTS_CPROC_CACHE_SIZE 256
+#define PARTS_CPROC_CACHE_SIZE 128
+#if defined(__SWITCH__)
+#define PARTS_CPROC_DEFAULT_VRAM_BUDGET (16u * 1024u * 1024u)
+#define PARTS_CPROC_DEFAULT_MAX_COUNT 32
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#define PARTS_CPROC_DEFAULT_VRAM_BUDGET (32u * 1024u * 1024u)
+#define PARTS_CPROC_DEFAULT_MAX_COUNT 64
+#else
+#define PARTS_CPROC_DEFAULT_VRAM_BUDGET (96u * 1024u * 1024u)
+#define PARTS_CPROC_DEFAULT_MAX_COUNT 128
+#endif
 
 struct cproc_cg_cache_entry {
 	struct string *name;
 	Texture texture;
+	size_t vram_bytes;
 };
 
 static struct cproc_cg_cache_entry cproc_cg_cache[PARTS_CPROC_CACHE_SIZE];
 static int nr_cproc_cg_cache = 0;
+static size_t cproc_cg_cache_bytes = 0;
+static size_t cproc_cg_cache_vram_budget = PARTS_CPROC_DEFAULT_VRAM_BUDGET;
+static int cproc_cg_cache_max_count = PARTS_CPROC_DEFAULT_MAX_COUNT;
+
+static size_t cproc_texture_vram_bytes(int w, int h)
+{
+	if (w <= 0 || h <= 0)
+		return 0;
+	return (size_t)w * (size_t)h * 4u;
+}
+
+static void cproc_cache_evict_tail(void)
+{
+	if (nr_cproc_cg_cache <= 0)
+		return;
+	struct cproc_cg_cache_entry *evict = &cproc_cg_cache[nr_cproc_cg_cache - 1];
+	gfx_delete_texture(&evict->texture);
+	if (evict->name)
+		free_string(evict->name);
+	if (cproc_cg_cache_bytes >= evict->vram_bytes)
+		cproc_cg_cache_bytes -= evict->vram_bytes;
+	else
+		cproc_cg_cache_bytes = 0;
+	memset(evict, 0, sizeof(*evict));
+	nr_cproc_cg_cache--;
+}
+
+void parts_cproc_set_cache_budget(size_t max_bytes, int max_count)
+{
+	if (max_count < 1)
+		max_count = 1;
+	if (max_count > PARTS_CPROC_CACHE_SIZE)
+		max_count = PARTS_CPROC_CACHE_SIZE;
+	cproc_cg_cache_vram_budget = max_bytes;
+	cproc_cg_cache_max_count = max_count;
+	while (nr_cproc_cg_cache > cproc_cg_cache_max_count
+			|| (nr_cproc_cg_cache > 1 && cproc_cg_cache_bytes > cproc_cg_cache_vram_budget)) {
+		cproc_cache_evict_tail();
+	}
+}
 
 void parts_cproc_cache_clear(void)
 {
@@ -858,16 +909,19 @@ void parts_cproc_cache_clear(void)
 			free_string(cproc_cg_cache[i].name);
 	}
 	nr_cproc_cg_cache = 0;
+	cproc_cg_cache_bytes = 0;
 }
 
 static void cproc_cg_cache_on_gl_reset(void *user)
 {
 	(void)user;
 	int out = 0;
+	size_t total_bytes = 0;
 	for (int i = 0; i < nr_cproc_cg_cache; i++) {
 		if (gfx_remap_texture(&cproc_cg_cache[i].texture) && cproc_cg_cache[i].texture.handle) {
 			if (out != i)
 				cproc_cg_cache[out] = cproc_cg_cache[i];
+			total_bytes += cproc_cg_cache[out].vram_bytes;
 			out++;
 		} else {
 			if (cproc_cg_cache[i].name)
@@ -875,6 +929,7 @@ static void cproc_cg_cache_on_gl_reset(void *user)
 		}
 	}
 	nr_cproc_cg_cache = out;
+	cproc_cg_cache_bytes = total_bytes;
 }
 
 static Texture *cproc_get_cached_texture(struct string *cg_name)
@@ -892,6 +947,10 @@ static Texture *cproc_get_cached_texture(struct string *cg_name)
 			}
 			if (gfx_remap_texture(&cproc_cg_cache[0].texture) && cproc_cg_cache[0].texture.handle)
 				return &cproc_cg_cache[0].texture;
+			if (cproc_cg_cache_bytes >= cproc_cg_cache[0].vram_bytes)
+				cproc_cg_cache_bytes -= cproc_cg_cache[0].vram_bytes;
+			else
+				cproc_cg_cache_bytes = 0;
 			if (cproc_cg_cache[0].name)
 				free_string(cproc_cg_cache[0].name);
 			nr_cproc_cg_cache--;
@@ -905,12 +964,13 @@ static Texture *cproc_get_cached_texture(struct string *cg_name)
 	if (!cg)
 		return NULL;
 
-	if (nr_cproc_cg_cache == PARTS_CPROC_CACHE_SIZE) {
-		struct cproc_cg_cache_entry *evict = &cproc_cg_cache[PARTS_CPROC_CACHE_SIZE - 1];
-		gfx_delete_texture(&evict->texture);
-		if (evict->name)
-			free_string(evict->name);
-		nr_cproc_cg_cache--;
+	size_t new_bytes = cproc_texture_vram_bytes(cg->metrics.w, cg->metrics.h);
+	/* Evict LRU textures before uploading to minimize peak VRAM (critical on Switch).
+	 * Slot 0 is always retained for the just-loaded texture so the caller's pointer stays valid. */
+	while (nr_cproc_cg_cache > 0
+			&& (nr_cproc_cg_cache >= cproc_cg_cache_max_count
+				|| cproc_cg_cache_bytes + new_bytes > cproc_cg_cache_vram_budget)) {
+		cproc_cache_evict_tail();
 	}
 	if (nr_cproc_cg_cache > 0) {
 		memmove(&cproc_cg_cache[1], &cproc_cg_cache[0],
@@ -919,6 +979,9 @@ static Texture *cproc_get_cached_texture(struct string *cg_name)
 	memset(&cproc_cg_cache[0], 0, sizeof(cproc_cg_cache[0]));
 	cproc_cg_cache[0].name = string_dup(cg_name);
 	gfx_init_texture_with_cg(&cproc_cg_cache[0].texture, cg);
+	cproc_cg_cache[0].vram_bytes = cproc_texture_vram_bytes(
+			cproc_cg_cache[0].texture.w, cproc_cg_cache[0].texture.h);
+	cproc_cg_cache_bytes += cproc_cg_cache[0].vram_bytes;
 	cg_free(cg);
 	nr_cproc_cg_cache++;
 	return &cproc_cg_cache[0].texture;
@@ -1174,7 +1237,38 @@ static bool build_mul_filter(struct parts_construction_process *cproc, struct pa
 	return true;
 }
 
-static bool build_blur_filter(struct parts_construction_process *cproc, struct parts_cp_filter *op, bool vertical)
+static bool blur_op_is_full_texture(const struct parts_construction_process *cproc,
+		const struct parts_cp_filter *op)
+{
+	if (!cproc->common.texture.handle || op->blur <= 0)
+		return false;
+	if (op->full_size)
+		return true;
+	return op->x == 0 && op->y == 0
+		&& op->w == TEX_LW(&cproc->common.texture)
+		&& op->h == TEX_LH(&cproc->common.texture);
+}
+
+static bool build_blur_filter_pair(struct parts_construction_process *cproc,
+		struct parts_cp_filter *op1, bool vert1,
+		struct parts_cp_filter *op2, bool vert2)
+{
+	if (!cproc->common.texture.handle)
+		return false;
+	int w = TEX_LW(&cproc->common.texture);
+	int h = TEX_LH(&cproc->common.texture);
+	if (w <= 0 || h <= 0)
+		return true;
+	Texture tmp = {0};
+	gfx_init_texture_blank_like(&tmp, &cproc->common.texture);
+	gfx_blur_rgb_to_fresh(&tmp, &cproc->common.texture, op1->blur, vert1);
+	gfx_blur_rgb_to_fresh(&cproc->common.texture, &tmp, op2->blur, vert2);
+	gfx_delete_texture(&tmp);
+	return true;
+}
+
+static bool build_blur_filter_ex(struct parts_construction_process *cproc, struct parts_cp_filter *op,
+		bool vertical, bool preserve_target)
 {
 	if (!cproc->common.texture.handle)
 		return false;
@@ -1187,11 +1281,19 @@ static bool build_blur_filter(struct parts_construction_process *cproc, struct p
 	if (w <= 0 || h <= 0 || op->blur <= 0)
 		return true;
 
-	// Blur samples the source repeatedly. Sampling the same texture that is
-	// attached to the draw framebuffer is undefined (a framebuffer feedback
-	// loop), even if we unbind/rebind the FBO between draws. In particular,
-	// GLES drivers can turn Dohna Dohna's blurred dungeon background into
-	// black/streaky garbage. Keep an immutable source for the whole filter.
+	if (!preserve_target && x == 0 && y == 0
+			&& w == TEX_LW(&cproc->common.texture) && h == TEX_LH(&cproc->common.texture)) {
+		Texture dst = {0};
+		gfx_init_texture_blank_like(&dst, &cproc->common.texture);
+		gfx_blur_rgb_to_fresh(&dst, &cproc->common.texture, op->blur, vertical);
+		gfx_delete_texture(&cproc->common.texture);
+		cproc->common.texture = dst;
+		return true;
+	}
+
+	// Sub-rect or format-preserving (RGB pixel-only) blur keeps an immutable copy of
+	// the source so sampling never creates a GLES framebuffer feedback loop while
+	// preserving outside pixels and the destination texture's GL storage format.
 	Texture source = {0};
 	gfx_init_texture_blank_like(&source, &cproc->common.texture);
 	gfx_copy_with_alpha_map(&source, 0, 0, &cproc->common.texture, 0, 0, TEX_LW(&source), TEX_LH(&source));
@@ -1201,6 +1303,11 @@ static bool build_blur_filter(struct parts_construction_process *cproc, struct p
 		gfx_copy_width_blur(&cproc->common.texture, x, y, &source, x, y, w, h, op->blur);
 	gfx_delete_texture(&source);
 	return true;
+}
+
+static bool build_blur_filter(struct parts_construction_process *cproc, struct parts_cp_filter *op, bool vertical)
+{
+	return build_blur_filter_ex(cproc, op, vertical, false);
 }
 
 static inline float cp_seg_dist2(float px, float py, float x0, float y0, float x1, float y1, bool round_cap)
@@ -1563,12 +1670,14 @@ bool parts_build_construction_process(struct parts *parts,
 	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
 	bool ok = false;
 	bool is_rgb_tex = false;
+	bool preserve_blur_target = false;
 	struct parts_cp_op *first_op = TAILQ_FIRST(&cproc->ops);
 	if (first_op && (first_op->type == PARTS_CP_CREATE ||
 	                 first_op->type == PARTS_CP_CREATE_PIXEL_ONLY ||
 	                 first_op->type == PARTS_CP_CG)) {
 		cproc->needs_pixel_snapshot = false;
 	} else if (first_op && cproc->common.texture.handle) {
+		preserve_blur_target = true;
 		gfx_begin_draw_target(&cproc->common.texture);
 	}
 	struct parts_cp_op *op;
@@ -1576,6 +1685,7 @@ bool parts_build_construction_process(struct parts *parts,
 		switch (op->type) {
 		case PARTS_CP_CREATE:
 			is_rgb_tex = false;
+			preserve_blur_target = false;
 			gfx_end_draw_target();
 			if (!build_create(parts, cproc, &op->create))
 				goto done;
@@ -1586,10 +1696,12 @@ bool parts_build_construction_process(struct parts *parts,
 			if (!build_create_pixel_only(parts, cproc, &op->create))
 				goto done;
 			is_rgb_tex = true;
+			preserve_blur_target = true;
 			gfx_begin_draw_target(&cproc->common.texture);
 			break;
 		case PARTS_CP_CG:
 			is_rgb_tex = false;
+			preserve_blur_target = false;
 			gfx_end_draw_target();
 			if (!build_cg(parts, cproc, &op->cg))
 				goto done;
@@ -1681,13 +1793,27 @@ bool parts_build_construction_process(struct parts *parts,
 				goto done;
 			break;
 		case PARTS_CP_HBLUR_FILTER:
-			if (!build_blur_filter(cproc, &op->filter, false))
+		case PARTS_CP_VBLUR_FILTER: {
+			bool vert1 = (op->type == PARTS_CP_VBLUR_FILTER);
+			struct parts_cp_op *next_op = TAILQ_NEXT(op, entry);
+			if (next_op && (next_op->type == PARTS_CP_HBLUR_FILTER || next_op->type == PARTS_CP_VBLUR_FILTER)
+					&& blur_op_is_full_texture(cproc, &op->filter)
+					&& blur_op_is_full_texture(cproc, &next_op->filter)) {
+				bool vert2 = (next_op->type == PARTS_CP_VBLUR_FILTER);
+				if (!build_blur_filter_pair(cproc, &op->filter, vert1, &next_op->filter, vert2))
+					goto done;
+				op = next_op;
+				break;
+			}
+			GLuint prev_handle = cproc->common.texture.handle;
+			if (!preserve_blur_target && blur_op_is_full_texture(cproc, &op->filter))
+				gfx_end_draw_target();
+			if (!build_blur_filter_ex(cproc, &op->filter, vert1, preserve_blur_target))
 				goto done;
+			if (cproc->common.texture.handle != prev_handle)
+				gfx_begin_draw_target(&cproc->common.texture);
 			break;
-		case PARTS_CP_VBLUR_FILTER:
-			if (!build_blur_filter(cproc, &op->filter, true))
-				goto done;
-			break;
+		}
 		case PARTS_CP_V14:
 			if (!build_v14(cproc, &op->v14))
 				goto done;

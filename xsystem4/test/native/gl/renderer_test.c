@@ -19,6 +19,9 @@ extern void test_activity_scale(struct parts *, bool, bool, float, float);
 extern GLuint test_load_3d_shader(const char *, const char *, int);
 int test_bone_texture_unit(void);
 GLuint test_create_bone_texture(void);
+extern void test_height_detector_gles3(void);
+extern void test_skinned_shader_normals_and_unweighted(void);
+extern void test_skinned_identity_bone_texture_reset(void (*)(void));
 extern void *test_re_renderer_create_with_billboard(int);
 extern GLuint test_re_renderer_get_billboard_tex(void *, int);
 extern void test_re_renderer_assert_valid(void *, int);
@@ -414,6 +417,42 @@ static void shader3d_tests(void) {
     glDeleteTextures(1,&tex); no_error();
     puts("PASS: 9 production 3D shader pairs link; 308-bone RGBA32F bone texture is bound to its own unit");
 }
+static void height_detector_gles3_test(void) {
+    int before=diagnostic_driver_errors;
+    if (SDL_GL_ExtensionSupported("GL_KHR_debug")) {
+        assert(SDL_setenv("ALICEHUB_GLES_DEBUG","1",1)==0);
+        gl_enable_diagnostics();
+    }
+    test_height_detector_gles3();
+    no_error();
+    assert(diagnostic_driver_errors==before);
+    if (SDL_GL_ExtensionSupported("GL_KHR_debug")) {
+        glDisable(GL_DEBUG_OUTPUT_KHR);
+        glDisable(GL_DEBUG_OUTPUT_SYNCHRONOUS_KHR);
+        assert(SDL_setenv("ALICEHUB_GLES_DEBUG","0",1)==0);
+    }
+    puts("PASS: GLES3 height detector reads R16UI via RGBA_INTEGER/UNSIGNED_INT with 0 GL errors and preserves FBO/GL state");
+}
+static void skinned_shader_gles3_test(void) {
+    test_skinned_shader_normals_and_unweighted();
+    no_error();
+    puts("PASS: skinned reign.v.glsl rotates normals accurately (+Y not transposed -Y) and preserves unweighted vertices");
+}
+static void trigger_unshared_context_reset(void) {
+    gfx_release_context_backup();
+    SDL_GLContext old_ctx=sdl.gl.context;
+    assert(SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT,0)==0);
+    SDL_GLContext rep=SDL_GL_CreateContext(sdl.window);
+    assert(rep && rep!=old_ctx && SDL_GL_GetCurrentContext()==rep);
+    gfx_restore_window();
+    assert(sdl.gl.context==rep);
+    SDL_GL_DeleteContext(old_ctx);
+}
+static void skinned_identity_bone_reset_test(void) {
+    test_skinned_identity_bone_texture_reset(trigger_unshared_context_reset);
+    no_error();
+    puts("PASS: identity RGBA32F bone texture upload and context reset retain valid non-zero skinned output");
+}
 static void blur_tests(void) {
     enum { W=15,H=11,N=W*H*4 };
     unsigned char input[N], expected[N], next[N];
@@ -604,6 +643,71 @@ static void sprite_tests(bool activity, bool v2) {
            activity?"activity loader":"HLL API", v2?2:1);
 }
 
+static void parts_color_order_test(void) {
+    /* AliceSoft Parts color formula: clamp(tex.rgb * multiply_color + add_color, 0, 1).
+     * Reversing the order (clamp(tex + add) * mul) turns solid-recolor bars (mul=0, add=RGB)
+     * pitch black and clips white raid routes (mul=color-120, add=130) to dark maroon. */
+    unsigned char white[4*4*4];
+    for (int i = 0; i < 16; i++) {
+        white[i*4+0] = 255; white[i*4+1] = 255; white[i*4+2] = 255; white[i*4+3] = 255;
+    }
+    struct parts p = {0};
+    struct parts_common c = {0};
+    parts_v2 = true;
+    p.local.pos = p.global.pos = (SDL_FPoint){8, 8};
+    p.local.scale.x = p.local.scale.y = p.global.scale.x = p.global.scale.y = 1.f;
+    p.world_matrix_self = &p;
+    fixture_part = &p;
+    p.global.alpha = 255;
+    c.w = 4; c.h = 4;
+    gfx_init_texture_with_pixels(&c.texture, 4, 4, white);
+    Texture target = {0};
+    gfx_init_texture_blank(&target, 16, 16);
+
+    /* Case 1: Dohna Dohna EXP gauge solid recolor: mul=(0,0,0), add=(71,141,235) -> (71,141,235) */
+    p.global.multiply_color = (SDL_Color){0, 0, 0, 255};
+    p.global.add_color = (SDL_Color){71, 141, 235, 0};
+    p.sub_color_mode = false;
+    GLuint fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, 16, 16);
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    test_render_cg(&p, &c);
+    gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    unsigned char *got = gfx_get_pixels(&target);
+    const unsigned char exp1[4] = {71, 141, 235, 255};
+    check_pixels(got + (9 * 16 + 9) * 4, exp1, 4, 1);
+    free(got);
+
+    /* Case 2: Dohna Dohna unreached raid route: white * (100,40,60) + (130,130,130) -> (230,170,190) */
+    p.global.multiply_color = (SDL_Color){100, 40, 60, 255};
+    p.global.add_color = (SDL_Color){130, 130, 130, 0};
+    fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, 16, 16);
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    test_render_cg(&p, &c);
+    gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    got = gfx_get_pixels(&target);
+    const unsigned char exp2[4] = {230, 170, 190, 255};
+    check_pixels(got + (9 * 16 + 9) * 4, exp2, 4, 1);
+    free(got);
+
+    /* Case 3: Subtractive tint: white * (255,0,186) - (0,0,128) -> (255,0,58) */
+    p.global.multiply_color = (SDL_Color){255, 0, 186, 255};
+    p.global.add_color = (SDL_Color){0, 0, 128, 0};
+    p.sub_color_mode = true;
+    fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, 16, 16);
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    test_render_cg(&p, &c);
+    gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    got = gfx_get_pixels(&target);
+    const unsigned char exp3[4] = {255, 0, 58, 255};
+    check_pixels(got + (9 * 16 + 9) * 4, exp3, 4, 1);
+    free(got);
+
+    gfx_delete_texture(&target);
+    gfx_delete_texture(&c.texture);
+    no_error();
+    puts("PASS: Parts fragment shader applies multiply_color before add_color/sub_color");
+}
+
 /* Position tracking is inside the FLAT's coordinate system. The component
  * transform (including its origin offset) must still place mode-0 particles.
  * Mode 1 follows animated emitter keys; mode 2 keeps its captured birth point.
@@ -694,10 +798,12 @@ int main(void) {
     sdl.format=SDL_AllocFormat(SDL_PIXELFORMAT_RGBA32); sdl.w=sdl.h=128;
     gl_initialize(); main_surface_init(128,128); gfx_draw_init(); parts_render_init(); no_error();
     job_attribute_test();
-    flat_emitter_origin_tests(); shader3d_tests(); blur_tests(); straight_alpha_cut_test(); gray_v14_and_fill_shader_tests(); sprite_tests(false,true);
+    parts_color_order_test();
+    flat_emitter_origin_tests(); shader3d_tests(); height_detector_gles3_test(); skinned_shader_gles3_test(); blur_tests(); straight_alpha_cut_test(); gray_v14_and_fill_shader_tests(); sprite_tests(false,true);
     sprite_tests(true,false); sprite_tests(true,true);
     resume_surface_tests(); replacement_context_negative_control();
     replacement_context_recovery_with_backup(); replacement_context_deferred_until_surface_ready(); replacement_context_recovery_without_backup();
+    skinned_identity_bone_reset_test();
     blur_tests(); sprite_tests(false,true); no_error();
     puts("PASS: 2D copy shaders and Parts CG shader render cleanly on recovered replacement context");
     printf("PASS: %d actual GL draws; %d feedback loops\n",draws,feedbacks);

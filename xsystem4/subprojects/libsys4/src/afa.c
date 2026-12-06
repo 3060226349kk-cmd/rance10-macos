@@ -176,7 +176,11 @@ static bool afa_load_file(struct archive_data *data)
 		return true;
 	}
 
-	if (!ar->f || fseek(ar->f, (long)(start + off), SEEK_SET) != 0) {
+#ifdef _WIN32
+	if (!ar->f || _fseeki64(ar->f, (__int64)(start + off), SEEK_SET) != 0) {
+#else
+	if (!ar->f || fseeko(ar->f, (off_t)(start + off), SEEK_SET) != 0) {
+#endif
 		WARNING("Failed to seek '%s': %s", ar->filename ? ar->filename : "<afa>", strerror(errno));
 		return false;
 	}
@@ -432,15 +436,27 @@ static bool afa_read_metadata(FILE *f, struct afa_archive *ar, int *error, strin
 		return false;
 	}
 
-	if (fseek(f, 0, SEEK_END) != 0) {
+#ifdef _WIN32
+	if (_fseeki64(f, 0, SEEK_END) != 0) {
 		*error = ARCHIVE_FILE_ERROR;
 		return false;
 	}
-	long fsize = ftell(f);
-	if (fsize < 44 || fseek(f, 0, SEEK_SET) != 0) {
+	__int64 fsize = _ftelli64(f);
+	if (fsize < 44 || _fseeki64(f, 0, SEEK_SET) != 0) {
 		*error = ARCHIVE_FILE_ERROR;
 		return false;
 	}
+#else
+	if (fseeko(f, 0, SEEK_END) != 0) {
+		*error = ARCHIVE_FILE_ERROR;
+		return false;
+	}
+	off_t fsize = ftello(f);
+	if (fsize < 44 || fseeko(f, 0, SEEK_SET) != 0) {
+		*error = ARCHIVE_FILE_ERROR;
+		return false;
+	}
+#endif
 	ar->file_size = (size_t)fsize;
 
 	if (strncmp(buf, "AFAH", 4)) {
@@ -480,11 +496,19 @@ static bool afa_read_metadata(FILE *f, struct afa_archive *ar, int *error, strin
 		return false;
 	}
 
-	if (fseek(f, ar->data_start, SEEK_SET) != 0 || fread(buf, 8, 1, f) != 1) {
+#ifdef _WIN32
+	if (_fseeki64(f, (__int64)ar->data_start, SEEK_SET) != 0 || fread(buf, 8, 1, f) != 1) {
 		*error = ARCHIVE_FILE_ERROR;
 		return false;
 	}
-	fseek(f, 0, SEEK_SET);
+	_fseeki64(f, 0, SEEK_SET);
+#else
+	if (fseeko(f, (off_t)ar->data_start, SEEK_SET) != 0 || fread(buf, 8, 1, f) != 1) {
+		*error = ARCHIVE_FILE_ERROR;
+		return false;
+	}
+	fseeko(f, 0, SEEK_SET);
+#endif
 
 	if (strncmp(buf, "DATA", 4)) {
 		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
@@ -535,6 +559,7 @@ struct afa_archive *afa_open_conv(const char *file, int flags, int *error,
 		ar->mmap_ptr = mmap(0, ar->file_size, PROT_READ, MAP_SHARED, fd, 0);
 		close(fd);
 		if (ar->mmap_ptr == MAP_FAILED) {
+			ar->mmap_ptr = NULL;
 			WARNING("mmap failed: %s", strerror(errno));
 			*error = ARCHIVE_FILE_ERROR;
 			goto exit_err;
@@ -548,7 +573,7 @@ struct afa_archive *afa_open_conv(const char *file, int flags, int *error,
 	ar->ar.conv = conv;
 	return ar;
 exit_err:
-	free(ar);
+	afa_free(&ar->ar);
 	return NULL;
 }
 

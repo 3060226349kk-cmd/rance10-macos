@@ -89,6 +89,7 @@ struct effect_shader {
 };
 
 struct effect_data {
+	Texture *dst;
 	Texture *old;
 	Texture *new;
 	float progress;
@@ -112,7 +113,7 @@ static void prepare_effect_shader(struct gfx_render_job *job, void *data)
 	glBindTexture(GL_TEXTURE_2D, d->old->handle);
 	glUniform1i(s->old, 1);
 
-	glUniform2f(s->resolution, config.view_width, config.view_height);
+	glUniform2f(s->resolution, TEX_LW(d->dst), TEX_LH(d->dst));
 	glUniform1f(s->progress, d->progress);
 	// gl_FragCoord is in physical pixels; shaders that use it divide by this
 	glUniform1f(s->frag_scale, d->frag_scale > 0 ? (float)d->frag_scale : 1.0f);
@@ -137,9 +138,9 @@ static void render_effect_shader(struct effect_shader *shader, Texture *dst, Tex
 		return;
 	if (!shader->s.program)
 		load_effect_shader(shader);
-	struct effect_data data = { .old = old, .new = new, .progress = progress, .frag_scale = TEX_SS(dst) };
-	mat4 world_transform = WORLD_TRANSFORM(TEX_LW(new), TEX_LH(new), 0, 0);
-	mat4 wv_transform = WV_TRANSFORM(config.view_width, config.view_height);
+	struct effect_data data = { .dst = dst, .old = old, .new = new, .progress = progress, .frag_scale = TEX_SS(dst) };
+	mat4 world_transform = WORLD_TRANSFORM(TEX_LW(dst), TEX_LH(dst), 0, 0);
+	mat4 wv_transform = WV_TRANSFORM(TEX_LW(dst), TEX_LH(dst));
 	struct gfx_render_job job = {
 		.shader = &shader->s,
 		.shape = GFX_RECTANGLE,
@@ -236,8 +237,10 @@ static void effect_zoom_rl(Texture *dst, Texture *old, Texture *new, float rate)
 
 static void effect_oscillate(Texture *dst, Texture *old, Texture *new, float rate)
 {
-	int delta_x = (rand() % (TEX_LW(dst) / 10) - (TEX_LW(dst) / 20)) * (1.0f - rate);
-	int delta_y = (rand() % (TEX_LH(dst) / 10) - (TEX_LH(dst) / 20)) * (1.0f - rate);;
+	int rx = TEX_LW(dst) / 10;
+	int ry = TEX_LH(dst) / 10;
+	int delta_x = rx > 0 ? (int)((rand() % rx - (TEX_LW(dst) / 20)) * (1.0f - rate)) : 0;
+	int delta_y = ry > 0 ? (int)((rand() % ry - (TEX_LH(dst) / 20)) * (1.0f - rate)) : 0;
 
 	gfx_copy(dst, 0, 0, old, 0, 0, TEX_LW(dst), TEX_LH(dst));
 	gfx_copy(dst, delta_x, delta_y, new, 0, 0, TEX_LW(dst), TEX_LH(dst));
@@ -399,13 +402,11 @@ int effect_update(float rate)
 	if (effect_functions[effect.type]) {
 		effect_functions[effect.type](&effect.view, &effect.old, gfx_main_surface(), rate);
 	} else {
-		Texture new;
-		gfx_copy_main_surface(&new);
-		render_effect_shader(effect_shaders[effect.type], &effect.view, &effect.old, &new, rate);
-		gfx_delete_texture(&new);
+		render_effect_shader(effect_shaders[effect.type], &effect.view, &effect.old, gfx_main_surface(), rate);
 	}
 
 	gfx_swap();
+	gfx_mark_frame_presented();
 	return 1;
 }
 

@@ -28,6 +28,7 @@
 #include "system4/zlib.h"
 
 #include "hll.h"
+#include "savedata.h"
 #include "xsystem4.h"
 
 /*
@@ -62,27 +63,45 @@ struct passregister {
 	int *integers;
 	size_t nr_strings;
 	char **strings;
+	bool dirty;
 };
 
 static size_t nr_registers = 0;
 static struct passregister *registers = NULL;
+static int passregister_batch_depth = 0;
 
 static int compare_int(const void *a, const void *b) {
-    return (*(int*)a - *(int*)b);
+    int ia = *(const int*)a;
+    int ib = *(const int*)b;
+    return (ia > ib) - (ia < ib);
 }
 
 static int compare_string(const void *a, const void *b) {
     return strcmp(*(const char **)a, *(const char **)b);
 }
 
-static void write_register(unsigned handle)
+static void free_register_entries(struct passregister *reg)
+{
+	free(reg->integers);
+	for (size_t i = 0; i < reg->nr_strings; i++) {
+		free(reg->strings[i]);
+	}
+	free(reg->strings);
+	reg->integers = NULL;
+	reg->strings = NULL;
+	reg->nr_integers = 0;
+	reg->nr_strings = 0;
+}
+
+static bool write_register(unsigned handle)
 {
 	struct passregister *reg = registers + handle;
 
-	FILE *f = file_open_utf8(reg->filename, "wb");
+	char *tmp_path = NULL;
+	FILE *f = atomic_save_open(reg->filename, "wb", &tmp_path);
 	if (!f) {
 		WARNING("Failed to open PassRegister file: %s: %s", display_utf0(reg->filename), strerror(errno));
-		return;
+		return false;
 	}
 
 	struct buffer buf;
@@ -103,35 +122,63 @@ static void write_register(unsigned handle)
 			raw_size, ZLIB_BEST_COMPRESSION);
 	if (!compressed_size) {
 		WARNING("Failed to compress PassRegister file: %s", display_utf0(reg->filename));
-		goto end;
+		free(compressed);
+		free(buf.buf);
+		atomic_save_abort(f, tmp_path);
+		return false;
 	}
 	uint8_t header[PSR_HEADER_SIZE] = {'P', 'S', 'R', 0, 0, 0, 0, 0};
 	LittleEndian_putDW(header, 8, raw_size);
 	LittleEndian_putDW(header, 12, compressed_size);
-	if (fwrite(header, sizeof(header), 1, f) != 1 || fwrite(compressed, compressed_size, 1, f) != 1) {
-		WARNING("Failed to write PassRegister file: %s: %s", display_utf0(reg->filename), strerror(errno));
-		goto end;
-	}
-end:
+	bool write_ok = fwrite(header, sizeof(header), 1, f) == 1
+		&& fwrite(compressed, compressed_size, 1, f) == 1;
 	free(compressed);
 	free(buf.buf);
-	if (fclose(f)) {
+	if (!write_ok) {
+		WARNING("Failed to write PassRegister file: %s: %s", display_utf0(reg->filename), strerror(errno));
+		atomic_save_abort(f, tmp_path);
+		return false;
+	}
+	if (!atomic_save_commit(f, reg->filename, tmp_path, false)) {
 		WARNING("Error writing to save file: %s: %s", display_utf0(reg->filename), strerror(errno));
-		goto end;
+		return false;
+	}
+	return true;
+}
+
+static void maybe_write_register(unsigned handle)
+{
+	registers[handle].dirty = true;
+	if (passregister_batch_depth > 0)
+		return;
+	if (write_register(handle))
+		registers[handle].dirty = false;
+}
+
+void passregister_set_batch(bool enabled)
+{
+	if (enabled) {
+		passregister_batch_depth++;
+		return;
+	}
+	if (passregister_batch_depth > 0)
+		passregister_batch_depth--;
+	if (passregister_batch_depth > 0)
+		return;
+	for (size_t i = 0; i < nr_registers; i++) {
+		if (registers[i].dirty && registers[i].filename) {
+			if (write_register((unsigned)i))
+				registers[i].dirty = false;
+		}
 	}
 }
-
-static cJSON *_type_check(const char *file, const char *func, int line, int type, cJSON *json)
-{
-	if (!json || json->type != type)
-		_vm_error("*ERROR*(%s:%s:%d): Invalid PassRegister save file", file, func, line);
-	return json;
-}
-
-#define type_check(type, json) _type_check(__FILE__, __func__, __LINE__, type, json)
 
 static void read_register_psr(struct passregister *reg, uint8_t *data, size_t data_len)
 {
+	if (data_len < PSR_HEADER_SIZE) {
+		WARNING("Broken PassRegister file");
+		return;
+	}
 	int version = LittleEndian_getDW(data, 4);
 	if (version != 0) {
 		WARNING("Unexpected PassRegister version %d", version);
@@ -139,8 +186,11 @@ static void read_register_psr(struct passregister *reg, uint8_t *data, size_t da
 	}
 	size_t raw_size = LittleEndian_getDW(data, 8);
 	size_t compressed_size = LittleEndian_getDW(data, 12);
-	if (PSR_HEADER_SIZE + compressed_size != data_len) {
+	if (compressed_size > data_len - PSR_HEADER_SIZE) {
 		WARNING("Broken PassRegister file");
+		return;
+	}
+	if (raw_size == 0) {
 		return;
 	}
 	uint8_t *raw = xmalloc(raw_size);
@@ -149,17 +199,48 @@ static void read_register_psr(struct passregister *reg, uint8_t *data, size_t da
 		free(raw);
 		return;
 	}
+	if (raw_size < 8) {
+		WARNING("Broken PassRegister payload");
+		free(raw);
+		return;
+	}
 
 	struct buffer buf;
 	buffer_init(&buf, raw, raw_size);
-	reg->nr_integers = buffer_read_int32(&buf);
-	reg->integers = xcalloc(reg->nr_integers, sizeof(int));
+	uint32_t nr_ints = (uint32_t)buffer_read_int32(&buf);
+	if ((size_t)nr_ints > (raw_size - buf.index) / 4) {
+		WARNING("Broken PassRegister integer count");
+		free(raw);
+		return;
+	}
+	reg->nr_integers = nr_ints;
+	reg->integers = reg->nr_integers ? xcalloc(reg->nr_integers, sizeof(int)) : NULL;
 	for (size_t i = 0; i < reg->nr_integers; i++) {
 		reg->integers[i] = buffer_read_int32(&buf);
 	}
-	reg->nr_strings = buffer_read_int32(&buf);
-	reg->strings = xcalloc(reg->nr_strings, sizeof(char*));
+	if (buf.index + 4 > raw_size) {
+		WARNING("Broken PassRegister string section");
+		free_register_entries(reg);
+		free(raw);
+		return;
+	}
+	uint32_t nr_strs = (uint32_t)buffer_read_int32(&buf);
+	if ((size_t)nr_strs > raw_size - buf.index) {
+		WARNING("Broken PassRegister string count");
+		free_register_entries(reg);
+		free(raw);
+		return;
+	}
+	reg->nr_strings = nr_strs;
+	reg->strings = reg->nr_strings ? xcalloc(reg->nr_strings, sizeof(char*)) : NULL;
 	for (size_t i = 0; i < reg->nr_strings; i++) {
+		if (buf.index >= raw_size || !memchr(buf.buf + buf.index, 0, raw_size - buf.index)) {
+			WARNING("Broken PassRegister string entry");
+			reg->nr_strings = i;
+			free_register_entries(reg);
+			free(raw);
+			return;
+		}
 		reg->strings[i] = strdup(buffer_skip_string(&buf));
 	}
 
@@ -169,20 +250,43 @@ static void read_register_psr(struct passregister *reg, uint8_t *data, size_t da
 static void read_register_json(struct passregister *reg, char *data)
 {
 	// parse/validate JSON data
-	cJSON *obj = type_check(cJSON_Object, cJSON_Parse(data));
-	cJSON *integers = type_check(cJSON_Array, cJSON_GetObjectItem(obj, "integers"));
-	cJSON *strings = type_check(cJSON_Array, cJSON_GetObjectItem(obj, "strings"));
+	cJSON *obj = cJSON_Parse(data);
+	if (!cJSON_IsObject(obj)) {
+		WARNING("Broken PassRegister JSON file");
+		cJSON_Delete(obj);
+		return;
+	}
+	cJSON *integers = cJSON_GetObjectItem(obj, "integers");
+	cJSON *strings = cJSON_GetObjectItem(obj, "strings");
+	if (!cJSON_IsArray(integers) || !cJSON_IsArray(strings)) {
+		WARNING("Broken PassRegister JSON structure");
+		cJSON_Delete(obj);
+		return;
+	}
 
 	reg->nr_integers = cJSON_GetArraySize(integers);
-	reg->integers = xcalloc(reg->nr_integers, sizeof(int));
+	reg->integers = reg->nr_integers ? xcalloc(reg->nr_integers, sizeof(int)) : NULL;
 	for (size_t i = 0; i < reg->nr_integers; i++) {
-		cJSON *value = type_check(cJSON_Number, cJSON_GetArrayItem(integers, i));
+		cJSON *value = cJSON_GetArrayItem(integers, i);
+		if (!cJSON_IsNumber(value)) {
+			WARNING("Broken PassRegister JSON integer");
+			free_register_entries(reg);
+			cJSON_Delete(obj);
+			return;
+		}
 		reg->integers[i] = value->valueint;
 	}
 	reg->nr_strings = cJSON_GetArraySize(strings);
-	reg->strings = xcalloc(reg->nr_strings, sizeof(char*));
+	reg->strings = reg->nr_strings ? xcalloc(reg->nr_strings, sizeof(char*)) : NULL;
 	for (size_t i = 0; i < reg->nr_strings; i++) {
-		cJSON *value = type_check(cJSON_String, cJSON_GetArrayItem(strings, i));
+		cJSON *value = cJSON_GetArrayItem(strings, i);
+		if (!cJSON_IsString(value)) {
+			WARNING("Broken PassRegister JSON string");
+			reg->nr_strings = i;
+			free_register_entries(reg);
+			cJSON_Delete(obj);
+			return;
+		}
 		reg->strings[i] = strdup(cJSON_GetStringValue(value));
 	}
 
@@ -192,6 +296,8 @@ static void read_register_json(struct passregister *reg, char *data)
 static void read_register(unsigned handle, const char *filename)
 {
 	struct passregister *reg = registers + handle;
+	free_register_entries(reg);
+	reg->dirty = false;
 	free(reg->filename);
 	reg->filename = savedir_path(filename);
 
@@ -199,7 +305,7 @@ static void read_register(unsigned handle, const char *filename)
 	char *data = file_read(reg->filename, &data_len);
 	if (!data)
 		return;
-	if (!memcmp(data, "PSR", 4)) {
+	if (data_len >= 4 && !memcmp(data, "PSR", 4)) {
 		read_register_psr(reg, (uint8_t *)data, data_len);
 	} else {
 		// JSON format created by old versions of xsystem4
@@ -208,8 +314,10 @@ static void read_register(unsigned handle, const char *filename)
 	free(data);
 
 	// Make sure the arrays are sorted.
-	qsort(reg->integers, reg->nr_integers, sizeof(int), compare_int);
-	qsort(reg->strings, reg->nr_strings, sizeof(char*), compare_string);
+	if (reg->nr_integers > 1)
+		qsort(reg->integers, reg->nr_integers, sizeof(int), compare_int);
+	if (reg->nr_strings > 1)
+		qsort(reg->strings, reg->nr_strings, sizeof(char*), compare_string);
 }
 
 static bool PassRegister_SetFileName(int handle, struct string *filename)
@@ -236,15 +344,18 @@ static bool PassRegister_RegistNumber(int handle, int n)
 {
 	if (handle < 0 || (size_t)handle >= nr_registers || !registers[handle].filename)
 		return false;
-	if (find_number(handle, n) != NULL)
+	if (find_number(handle, n) != NULL) {
+		if (registers[handle].dirty)
+			maybe_write_register(handle);
 		return true;
+	}
 
 	struct passregister *reg = registers + handle;
 	reg->integers = xrealloc_array(reg->integers, reg->nr_integers, reg->nr_integers+1, sizeof(int));
 	// NOTE: this could be improved by using O(n) insertion
 	reg->integers[reg->nr_integers++] = n;
 	qsort(reg->integers, reg->nr_integers, sizeof(int), compare_int);
-	write_register(handle);
+	maybe_write_register(handle);
 	return true;
 }
 
@@ -253,22 +364,32 @@ static char **find_text(int handle, const char *text)
 	struct passregister *reg = registers + handle;
 	if (!reg->nr_strings)
 		return NULL;
-	return bsearch(&text, reg->strings, reg->nr_strings, sizeof(char*), compare_string);
+	char **exact = bsearch(&text, reg->strings, reg->nr_strings, sizeof(char*), compare_string);
+	if (exact)
+		return exact;
+	for (size_t i = 0; i < reg->nr_strings; i++) {
+		if (save_symbols_equal(reg->strings[i], text))
+			return &reg->strings[i];
+	}
+	return NULL;
 }
 
 static bool PassRegister_RegistText(int handle, struct string *text)
 {
 	if (handle < 0 || (size_t)handle >= nr_registers || !registers[handle].filename)
 		return false;
-	if (find_text(handle, text->text) != NULL)
+	if (find_text(handle, text->text) != NULL) {
+		if (registers[handle].dirty)
+			maybe_write_register(handle);
 		return true;
+	}
 
 	struct passregister *reg = registers + handle;
 	reg->strings = xrealloc_array(reg->strings, reg->nr_strings, reg->nr_strings+1, sizeof(char*));
 	// NOTE: this could be improved by using O(n) insertion
 	reg->strings[reg->nr_strings++] = strdup(text->text);
 	qsort(reg->strings, reg->nr_strings, sizeof(char*), compare_string);
-	write_register(handle);
+	maybe_write_register(handle);
 	return true;
 }
 
@@ -283,7 +404,7 @@ static bool PassRegister_UnregistNumber(int handle, int n)
 		int i = found - reg->integers;
 		reg->nr_integers--;
 		memmove(found, found + 1, (reg->nr_integers - i) * sizeof(int));
-		write_register(handle);
+		maybe_write_register(handle);
 	}
 	return true;
 }
@@ -297,9 +418,10 @@ static bool PassRegister_UnregistText(int handle, struct string *text)
 	char **found = find_text(handle, text->text);
 	if (found) {
 		int i = found - reg->strings;
+		free(*found);
 		reg->nr_strings--;
 		memmove(found, found + 1, (reg->nr_strings - i) * sizeof(char*));
-		write_register(handle);
+		maybe_write_register(handle);
 	}
 	return true;
 }
@@ -310,16 +432,14 @@ static bool PassRegister_UnregistAll(int handle)
 		return false;
 
 	struct passregister *reg = registers + handle;
-	if (!reg->nr_integers && !reg->nr_strings)
+	if (!reg->nr_integers && !reg->nr_strings) {
+		if (reg->dirty)
+			maybe_write_register(handle);
 		return true;
+	}
 
-	free(reg->integers);
-	free(reg->strings);
-	reg->integers = NULL;
-	reg->strings = NULL;
-	reg->nr_integers = 0;
-	reg->nr_strings = 0;
-	write_register(handle);
+	free_register_entries(reg);
+	maybe_write_register(handle);
 	return true;
 }
 
@@ -339,13 +459,10 @@ static bool PassRegister_ExistText(int handle, struct string *text)
 
 static void PassRegister_fini(void)
 {
+	passregister_batch_depth = 0;
 	for (size_t i = 0; i < nr_registers; i++) {
 		free(registers[i].filename);
-		free(registers[i].integers);
-		for (size_t j = 0; j < registers[i].nr_strings; j++) {
-			free(registers[i].strings[j]);
-		}
-		free(registers[i].strings);
+		free_register_entries(&registers[i]);
 	}
 	free(registers);
 	registers = NULL;

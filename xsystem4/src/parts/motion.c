@@ -14,6 +14,7 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <limits.h>
 #include "system4.h"
 #include "system4/string.h"
 
@@ -75,7 +76,7 @@ static void parts_motion_list_clear(struct parts_motion_list *motion_list)
 
 static void parts_motion_list_add(struct parts_motion_list *motion_list, struct parts_motion *motion)
 {
-	if (motion->end_time > motion_end_t)
+	if ((!parts_current || !parts_current->background) && motion->end_time > motion_end_t)
 		motion_end_t = motion->end_time;
 	struct parts_motion *p;
 	TAILQ_FOREACH(p, motion_list, entry) {
@@ -615,10 +616,8 @@ void PE_BeginMotion(void)
 	parts_init_all_motion();
 }
 
-void PE_EndMotion(void)
+static void parts_end_motion(void)
 {
-	if (parts_began_click)
-		return;
 	motion_t = 0;
 	motion_end_t = 0;
 	is_motion = false;
@@ -626,33 +625,43 @@ void PE_EndMotion(void)
 	parts_fini_all_motion();
 }
 
+void PE_EndMotion(void)
+{
+	if (parts_began_click)
+		return;
+	parts_end_motion();
+}
+
 void PE_SetMotionTime(int t)
 {
 	if (!is_motion)
 		return;
-	if (motion_t == t)
+	if (motion_t == t && t < motion_end_t)
 		return;
 	motion_t = t;
 	parts_update_all_motion();
 	if (t >= motion_end_t)
-		PE_EndMotion();
+		parts_end_motion();
 }
 
 void PE_SeekEndMotion(void)
 {
-	PE_SetMotionTime(motion_end_t - 1);
+	PE_SetMotionTime(motion_end_t);
 }
 
 static int msgskip_speedup_rate = 1;
 
 void PE_UpdateMotionTime(int time, bool skip)
 {
-	if (is_motion_paused)
+	if (is_motion_paused || !is_motion)
 		return;
-	if (skip)
-		PE_SetMotionTime(motion_t + time * msgskip_speedup_rate);
-	else
-		PE_SetMotionTime(motion_t + time);
+	if (time < 0)
+		time = 0;
+	int64_t delta = skip ? (int64_t)time * (int64_t)msgskip_speedup_rate : (int64_t)time;
+	int64_t next = (int64_t)motion_t + delta;
+	if (next > INT_MAX)
+		next = INT_MAX;
+	PE_SetMotionTime((int)next);
 }
 
 void PE_SetSpeedupRateByMessageSkip(int parts_no, int rate)
@@ -679,7 +688,7 @@ int PE_GetMotionEndTime(void)
 
 void PE_PauseMotion(bool pause)
 {
-	if (parts_began_click)
+	if (pause && parts_began_click)
 		return;
 	if (!is_motion)
 		return;
@@ -692,4 +701,50 @@ void PE_PauseMotion(bool pause)
 	// stuck at the last shake position.
 	if (pause)
 		parts_set_global_pos((Point){ 0, 0 });
+}
+
+void parts_motion_restore_state(bool active, int t, int end_t)
+{
+	parts_motion_list_clear(&global_motion_list);
+	while (!TAILQ_EMPTY(&sound_motion_list)) {
+		struct sound_motion *sound = TAILQ_FIRST(&sound_motion_list);
+		TAILQ_REMOVE(&sound_motion_list, sound, entry);
+		if (sound->sound_name)
+			free_string(sound->sound_name);
+		free(sound);
+	}
+	is_motion = active;
+	is_motion_paused = false;
+	motion_t = active && t > 0 ? t : 0;
+	if (end_t < 0) {
+		motion_end_t = 0;
+		return;
+	}
+	int max_end = end_t > 0 ? end_t : 0;
+	struct parts *parts;
+	PARTS_LIST_FOREACH(parts) {
+		struct parts_motion *m;
+		TAILQ_FOREACH(m, &parts->motion, entry) {
+			if (m->end_time > max_end)
+				max_end = m->end_time;
+		}
+	}
+	motion_end_t = max_end;
+}
+
+void parts_motion_end_session(void)
+{
+	parts_motion_list_clear(&global_motion_list);
+	while (!TAILQ_EMPTY(&sound_motion_list)) {
+		struct sound_motion *sound = TAILQ_FIRST(&sound_motion_list);
+		TAILQ_REMOVE(&sound_motion_list, sound, entry);
+		if (sound->sound_name)
+			free_string(sound->sound_name);
+		free(sound);
+	}
+	is_motion = false;
+	is_motion_paused = false;
+	motion_t = 0;
+	motion_end_t = 0;
+	msgskip_speedup_rate = 1;
 }

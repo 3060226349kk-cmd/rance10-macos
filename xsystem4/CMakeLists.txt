@@ -10,35 +10,104 @@ if(ANDROID)
   add_link_options("LINKER:-z,max-page-size=16384")
 endif()
 
+if(NINTENDO_SWITCH)
+  add_compile_options(-ffunction-sections -fdata-sections)
+endif()
+
 include(FetchContent)
-if(ALICEHUB_IOS OR ALICEHUB_MACOS OR NINTENDO_SWITCH)
-  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-  set(CGLM_SHARED OFF CACHE BOOL "" FORCE)
-  set(CGLM_STATIC ON CACHE BOOL "" FORCE)
-endif()
+if(ALICEHUB_LINUX)
+  include(CheckCSourceCompiles)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(CGLM IMPORTED_TARGET cglm)
+  if(CGLM_FOUND)
+    set(XSYS4_CGLM_TARGET PkgConfig::CGLM)
+  else()
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(CGLM_SHARED OFF CACHE BOOL "" FORCE)
+    set(CGLM_STATIC ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      cglm
+      URL https://github.com/recp/cglm/archive/refs/tags/v0.9.2.tar.gz
+      URL_HASH SHA1=cb8472aa8c2ab67b66378dbaf10c2c7368d4e4c3
+    )
+    FetchContent_MakeAvailable(cglm)
+    set(XSYS4_CGLM_TARGET cglm)
+  endif()
 
-FetchContent_Declare(
-  cglm
-  URL https://github.com/recp/cglm/archive/refs/tags/v0.9.2.tar.gz
-  URL_HASH SHA1=cb8472aa8c2ab67b66378dbaf10c2c7368d4e4c3
-)
-FetchContent_MakeAvailable(cglm)
+  pkg_check_modules(FFI REQUIRED IMPORTED_TARGET libffi)
+  set(XSYS4_FFI_TARGET PkgConfig::FFI)
 
-add_library(ffi STATIC IMPORTED)
-set_target_properties(ffi PROPERTIES
-  IMPORTED_LOCATION ${CMAKE_STAGING_PREFIX}/lib/libffi.a
-  INTERFACE_INCLUDE_DIRECTORIES ${CMAKE_STAGING_PREFIX}/include)
+  find_package(Freetype REQUIRED)
+  find_package(SDL2 QUIET)
+  if(TARGET SDL2::SDL2)
+    set(XSYS4_SDL2_TARGET SDL2::SDL2)
+  else()
+    pkg_check_modules(LINUX_SDL2 REQUIRED IMPORTED_TARGET sdl2)
+    set(XSYS4_SDL2_TARGET PkgConfig::LINUX_SDL2)
+  endif()
 
-find_package(Freetype REQUIRED)
-find_package(SDL2 REQUIRED)
-if(NINTENDO_SWITCH AND CMAKE_STAGING_PREFIX)
-  list(PREPEND CMAKE_FIND_ROOT_PATH "${CMAKE_STAGING_PREFIX}")
+  pkg_check_modules(SNDFILE REQUIRED IMPORTED_TARGET sndfile)
+  set(XSYS4_SNDFILE_TARGET PkgConfig::SNDFILE)
+  set(CMAKE_REQUIRED_INCLUDES ${SNDFILE_INCLUDE_DIRS})
+  set(CMAKE_REQUIRED_LIBRARIES ${SNDFILE_LINK_LIBRARIES})
+  check_c_source_compiles("
+    #include <sndfile.h>
+    int main(void) { return SF_FORMAT_OPUS == 0; }
+  " LINUX_SNDFILE_HAS_OPUS)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+  if(NOT LINUX_SNDFILE_HAS_OPUS)
+    message(WARNING "libsndfile headers do not declare SF_FORMAT_OPUS; Opus audio may be unavailable")
+  endif()
+
+  pkg_check_modules(LINUX_GLES REQUIRED IMPORTED_TARGET glesv2)
+  find_package(PNG REQUIRED)
+  find_package(ZLIB REQUIRED)
+  find_package(Threads REQUIRED)
+else()
+  if(ALICEHUB_IOS OR ALICEHUB_MACOS OR NINTENDO_SWITCH)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(CGLM_SHARED OFF CACHE BOOL "" FORCE)
+    set(CGLM_STATIC ON CACHE BOOL "" FORCE)
+  endif()
+
+  if(ALICEHUB_MACOS AND EXISTS "${CMAKE_STAGING_PREFIX}/lib/libcglm.a" AND EXISTS "${CMAKE_STAGING_PREFIX}/include/cglm/cglm.h")
+    add_library(cglm_prestage STATIC IMPORTED)
+    set_target_properties(cglm_prestage PROPERTIES
+      IMPORTED_LOCATION "${CMAKE_STAGING_PREFIX}/lib/libcglm.a"
+      INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_STAGING_PREFIX}/include")
+    set(XSYS4_CGLM_TARGET cglm_prestage)
+    set(XSYS4_CGLM_PRESTAGED TRUE)
+  else()
+    FetchContent_Declare(
+      cglm
+      URL https://github.com/recp/cglm/archive/refs/tags/v0.9.2.tar.gz
+      URL_HASH SHA1=cb8472aa8c2ab67b66378dbaf10c2c7368d4e4c3
+    )
+    FetchContent_MakeAvailable(cglm)
+    set(XSYS4_CGLM_TARGET cglm)
+    set(XSYS4_CGLM_PRESTAGED FALSE)
+  endif()
+
+  add_library(ffi STATIC IMPORTED)
+  set_target_properties(ffi PROPERTIES
+    IMPORTED_LOCATION ${CMAKE_STAGING_PREFIX}/lib/libffi.a
+    INTERFACE_INCLUDE_DIRECTORIES ${CMAKE_STAGING_PREFIX}/include)
+  set(XSYS4_FFI_TARGET ffi)
+
+  find_package(Freetype REQUIRED)
+  find_package(SDL2 REQUIRED)
+  set(XSYS4_SDL2_TARGET SDL2::SDL2)
+  if(NINTENDO_SWITCH AND CMAKE_STAGING_PREFIX)
+    list(PREPEND CMAKE_FIND_ROOT_PATH "${CMAKE_STAGING_PREFIX}")
+  endif()
+  find_package(SndFile REQUIRED)
+  if(NOT SndFile_WITH_EXTERNAL_LIBS OR NOT SndFile_WITH_OPUS)
+    message(FATAL_ERROR "libsndfile must be built with Ogg Vorbis and Ogg Opus support")
+  endif()
+  set(XSYS4_SNDFILE_TARGET SndFile::sndfile)
+  find_package(ZLIB REQUIRED)
 endif()
-find_package(SndFile REQUIRED)
-if(NOT SndFile_WITH_EXTERNAL_LIBS OR NOT SndFile_WITH_OPUS)
-  message(FATAL_ERROR "libsndfile must be built with Ogg Vorbis and Ogg Opus support")
-endif()
-find_package(ZLIB REQUIRED)
 
 add_subdirectory(subprojects/libsys4)
 
@@ -58,12 +127,40 @@ elseif(ALICEHUB_MACOS)
   target_compile_definitions(xsystem4 PRIVATE ALICEHUB_MACOS SDL_MAIN_HANDLED)
 elseif(NINTENDO_SWITCH)
   add_executable(xsystem4)
-  target_compile_definitions(xsystem4 PRIVATE ALICEHUB_SWITCH_XSYSTEM4 SDL_MAIN_HANDLED XSYS4_DATA_DIR="romfs:")
+  target_compile_definitions(xsystem4 PRIVATE
+    ALICEHUB_SWITCH_XSYSTEM4
+    ALICEHUB_RUNTIME_MENU
+    ALICEHUB_CONTROLS
+    SDL_MAIN_HANDLED
+    XSYS4_DATA_DIR="romfs:")
   include(../cmake/switch/Packaging.cmake)
   set(romfs "${CMAKE_CURRENT_BINARY_DIR}/romfs")
-  file(COPY fonts shaders DESTINATION "${romfs}")
+  file(REMOVE_RECURSE "${romfs}/fonts")
+  file(COPY shaders DESTINATION "${romfs}")
   alicehub_switch_package(xsystem4 "${romfs}")
   target_sources(xsystem4 PRIVATE ../cmake/switch/hub/runtime_menu_system4.c)
+elseif(ALICEHUB_LINUX)
+  add_executable(xsystem4)
+  target_compile_definitions(xsystem4 PRIVATE
+    ALICEHUB_LINUX
+    ALICEHUB_RUNTIME_MENU
+    ALICEHUB_CONTROLS
+    ALICEHUB_ENGINE="xsystem4"
+    XSYS4_DATA_DIR="share/alicehub/xsystem4")
+  if(LINUX_SNDFILE_HAS_OPUS)
+    target_compile_definitions(xsystem4 PRIVATE HAVE_OPUS=1)
+  endif()
+  target_include_directories(xsystem4 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/switch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/switch/hub")
+  target_sources(xsystem4 PRIVATE
+    ../cmake/switch/hub/runtime_menu.c
+    ../cmake/switch/hub/runtime_capture.c
+    ../cmake/switch/hub/runtime_menu_system4.c
+    ../cmake/switch/hub/controller_profile.c
+    ../cmake/switch/hub/controller_runtime.c
+    ../cmake/switch/hub/model.c
+    ../cmake/switch/hub/platform_linux.c)
 else()
   add_library(xsystem4 SHARED)
 endif()
@@ -282,7 +379,7 @@ target_sources(xsystem4 PRIVATE
   )
 
 target_link_libraries(xsystem4 PRIVATE
-  m ZLIB::ZLIB SDL2::SDL2 Freetype::Freetype ffi cglm SndFile::sndfile sys4)
+  m ZLIB::ZLIB ${XSYS4_SDL2_TARGET} Freetype::Freetype ${XSYS4_FFI_TARGET} ${XSYS4_CGLM_TARGET} ${XSYS4_SNDFILE_TARGET} sys4)
 if(ALICEHUB_IOS)
   target_link_libraries(xsystem4 PRIVATE "-framework OpenGLES")
   install(TARGETS sys4 cglm)
@@ -290,12 +387,19 @@ if(ALICEHUB_IOS)
 elseif(ALICEHUB_MACOS)
   target_link_directories(xsystem4 PRIVATE "${ALICEHUB_ANGLE_LIB_DIR}")
   target_link_libraries(xsystem4 PRIVATE GLESv2 EGL)
-  install(TARGETS sys4 cglm)
+  if(XSYS4_CGLM_PRESTAGED)
+    install(TARGETS sys4)
+  else()
+    install(TARGETS sys4 cglm)
+  endif()
   install(FILES include/xsystem4_main.h include/modifier_api.h DESTINATION include)
 elseif(NINTENDO_SWITCH)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(SWITCH_GLES REQUIRED IMPORTED_TARGET glesv2)
   target_link_libraries(xsystem4 PRIVATE PkgConfig::SWITCH_GLES EGL glapi drm_nouveau stdc++)
+elseif(ALICEHUB_LINUX)
+  target_link_libraries(xsystem4 PRIVATE PkgConfig::LINUX_GLES PNG::PNG Threads::Threads ${CMAKE_DL_LIBS})
+  install(DIRECTORY fonts shaders DESTINATION share/alicehub/xsystem4)
 else()
   target_link_libraries(xsystem4 PRIVATE GLESv3)
 endif()

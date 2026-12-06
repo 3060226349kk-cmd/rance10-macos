@@ -59,6 +59,8 @@ struct movie_context {
 	struct SwsContext *sws_ctx;
 	AVFrame *sws_frame;
 	void *sws_buf;
+	int sws_w;
+	int sws_h;
 
 	sts_mixer_stream_t sts_stream;
 	int bytes_per_sample;
@@ -101,6 +103,7 @@ static bool init_decoder(struct decoder *dec, AVStream *stream)
 	dec->ctx = avcodec_alloc_context3(codec);
 	if (avcodec_parameters_to_context(dec->ctx, stream->codecpar) < 0)
 		return false;
+	dec->ctx->thread_count = 0;
 	if (avcodec_open2(dec->ctx, codec, NULL) != 0)
 		return false;
 	dec->frame = av_frame_alloc();
@@ -194,6 +197,7 @@ static int audio_callback(sts_mixer_sample_t *sample, void *data)
 		free(sample->data);
 		sample->length = 0;
 		sample->data = NULL;
+		mc->audio.finished = true;
 		mc->voice = -1;
 		return STS_STREAM_COMPLETE;
 	}
@@ -203,12 +207,15 @@ static int audio_callback(sts_mixer_sample_t *sample, void *data)
 		free(sample->data);
 		sample->length = 0;
 		sample->data = NULL;
+		mc->audio.finished = true;
 		mc->voice = -1;
 		return STS_STREAM_COMPLETE;
 	}
 	unsigned samples = mc->audio.frame->nb_samples;
 	if (samples == 0) {
 		sample->length = 0;
+		mc->audio.finished = true;
+		mc->voice = -1;
 		return STS_STREAM_COMPLETE;
 	}
 	if (samples * out_channels != sample->length) {
@@ -400,10 +407,8 @@ void movie_free(struct movie_context *mc)
 	if (!mc)
 		return;
 	unregister_movie(mc);
-	int voice = mc->voice;
 	mc->voice = -1;
-	if (voice >= 0)
-		mixer_stream_stop(voice);
+	mixer_stream_stop_stream(&mc->sts_stream);
 	if (mc->sts_stream.sample.data)
 		free(mc->sts_stream.sample.data);
 
@@ -433,11 +438,8 @@ bool movie_play(struct movie_context *mc)
 {
 	if (!mc)
 		return false;
-	if (mc->voice >= 0) {
-		int prev_voice = mc->voice;
-		mc->voice = -1;
-		mixer_stream_stop(prev_voice);
-	}
+	mc->voice = -1;
+	mixer_stream_stop_stream(&mc->sts_stream);
 	mc->skipped = false;
 	mc->playing = true;
 	movie_playback_seq++;
@@ -479,6 +481,8 @@ bool movie_play(struct movie_context *mc)
 		return true;
 	}
 	mc->voice = mixer_stream_play(&mc->sts_stream, mc->volume);
+	if (mc->voice < 0)
+		mc->audio.finished = true;
 	return true;
 }
 
@@ -497,25 +501,50 @@ bool movie_draw(struct movie_context *mc, struct sact_sprite *sprite)
 		texture = &mc->temp_surface;
 	}
 
-	if (!mc->sws_ctx) {
-		if (!mc->video.ctx || mc->video.ctx->width <= 0 || mc->video.ctx->height <= 0 ||
-		    !texture || texture->w <= 0 || texture->h <= 0)
-			return false;
+	if (!mc->video.ctx || mc->video.ctx->width <= 0 || mc->video.ctx->height <= 0 ||
+	    !texture || texture->w <= 0 || texture->h <= 0)
+		return false;
+	if (!mc->sws_ctx || !mc->sws_frame || !mc->sws_buf ||
+	    texture->w != mc->sws_w || texture->h != mc->sws_h) {
+		if (mc->sws_ctx) {
+			sws_freeContext(mc->sws_ctx);
+			mc->sws_ctx = NULL;
+		}
+		if (mc->sws_frame)
+			av_frame_free(&mc->sws_frame);
+		if (mc->sws_buf) {
+			av_free(mc->sws_buf);
+			mc->sws_buf = NULL;
+		}
+		mc->sws_w = 0;
+		mc->sws_h = 0;
+
 		mc->sws_ctx = sws_getContext(
 			mc->video.ctx->width, mc->video.ctx->height, mc->video.ctx->pix_fmt,
-			texture->w, texture->h, AV_PIX_FMT_RGBA, SWS_BICUBIC, NULL, NULL, NULL);
+			texture->w, texture->h, AV_PIX_FMT_RGBA, SWS_FAST_BILINEAR, NULL, NULL, NULL);
 		if (!mc->sws_ctx)
 			return false;
 		mc->sws_frame = av_frame_alloc();
 		int size = av_image_get_buffer_size(AV_PIX_FMT_RGBA, texture->w, texture->h, 1);
-		if (!mc->sws_frame || size <= 0)
+		if (!mc->sws_frame || size <= 0) {
+			sws_freeContext(mc->sws_ctx);
+			mc->sws_ctx = NULL;
+			if (mc->sws_frame)
+				av_frame_free(&mc->sws_frame);
 			return false;
+		}
 		mc->sws_buf = av_malloc(size);
-		if (!mc->sws_buf)
+		if (!mc->sws_buf) {
+			sws_freeContext(mc->sws_ctx);
+			mc->sws_ctx = NULL;
+			av_frame_free(&mc->sws_frame);
 			return false;
+		}
 		av_image_fill_arrays(
 			mc->sws_frame->data, mc->sws_frame->linesize,
 			mc->sws_buf, AV_PIX_FMT_RGBA, texture->w, texture->h, 1);
+		mc->sws_w = texture->w;
+		mc->sws_h = texture->h;
 	}
 
 	// Decode a frame, unless we already have one.
@@ -533,6 +562,12 @@ bool movie_draw(struct movie_context *mc, struct sact_sprite *sprite)
 		// We have spare time, let's buffer some packets.
 		preload_packets(mc);
 		return true;
+	}
+	int skipped = 0;
+	while (pts + 0.04 < now && skipped < 8 && decode_frame(&mc->video, mc)) {
+		ts = mc->video.frame->best_effort_timestamp;
+		pts = (ts != AV_NOPTS_VALUE) ? av_q2d(mc->video.stream->time_base) * (double)ts : now;
+		skipped++;
 	}
 
 	// Convert to RGB and update the texture.
@@ -579,8 +614,7 @@ bool movie_set_volume(struct movie_context *mc, int volume)
 	else if (volume > 100)
 		volume = 100;
 	mc->volume = volume;
-	if (mc->voice >= 0)
-		mixer_stream_set_volume(mc->voice, volume);
+	mixer_stream_set_volume_stream(&mc->sts_stream, volume);
 	return true;
 }
 
@@ -642,12 +676,49 @@ bool movie_skip_active(void)
 		if (mc && mc->playing && !mc->skipped && !movie_is_end(mc)) {
 			mc->skipped = true;
 			mc->playing = false;
-			int voice = mc->voice;
 			mc->voice = -1;
-			if (voice >= 0)
-				mixer_stream_stop(voice);
+			mixer_stream_stop_stream(&mc->sts_stream);
 			skipped_any = true;
 		}
 	}
 	return skipped_any;
+}
+
+
+static bool movie_bg_paused = false;
+static uint32_t movie_bg_pause_tick = 0;
+
+static uint32_t shift_movie_tick_clamped(uint32_t tick, uint32_t delta, uint32_t now_ticks)
+{
+	uint32_t shifted = tick + delta;
+	if ((int32_t)(now_ticks - shifted) < 0)
+		return now_ticks;
+	return shifted;
+}
+
+void movie_on_background(bool paused)
+{
+	if (paused) {
+		if (!movie_bg_paused) {
+			movie_bg_paused = true;
+			movie_bg_pause_tick = SDL_GetTicks();
+		}
+		return;
+	}
+	if (!movie_bg_paused)
+		return;
+	uint32_t now_ticks = SDL_GetTicks();
+	uint32_t delta = now_ticks - movie_bg_pause_tick;
+	movie_bg_paused = false;
+	for (int i = 0; i < nr_active_movies; i++) {
+		struct movie_context *mc = active_movies[i];
+		if (!mc || !mc->playing || mc->skipped)
+			continue;
+		SDL_LockMutex(mc->timer_mutex);
+		if (mc->wall_time_ms) {
+			uint32_t shifted = shift_movie_tick_clamped(mc->wall_time_ms, delta, now_ticks);
+			mc->wall_time_ms = shifted ? shifted : 1;
+		}
+		SDL_UnlockMutex(mc->timer_mutex);
+	}
 }

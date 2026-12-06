@@ -37,6 +37,9 @@
 #include "xsystem4.h"
 #include "hll.h"
 #include "system4/file.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #ifdef ALICEHUB_IOS
 #include "EnginePlatform.h"
 #elif defined(ALICEHUB_MACOS)
@@ -194,16 +197,21 @@ HLL_WARN_UNIMPLEMENTED(false, bool, SystemService, InitMainWindowPosAndSize);
 
 static bool SystemService_UpdateView(void)
 {
+	if (gfx_consume_frame_presented())
+		return true;
 	gfx_swap();
 	return true;
 }
+
+#ifndef __ANDROID__
+static char *previous_title = NULL;
+#endif
 
 static void SystemService_ShowWaitMessage(bool show)
 {
 #ifdef __ANDROID__
 	SDL_AndroidSendMessage(0x8001, show);
 #else
-	static char *previous_title;
 	if (!sdl.window) return;
 	if (show && !previous_title) {
 		previous_title = strdup(SDL_GetWindowTitle(sdl.window));
@@ -272,16 +280,41 @@ struct window_settings {
 	bool close_game_confirm;
 };
 
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#define SYSTEMSERVICE_MOBILE_PLATFORM 1
+#endif
+
+static struct window_settings window_settings_defaults(void)
+{
+	return (struct window_settings) {
+		.aspect_ratio = ASPECT_RATIO_NORMAL,
+		.scaling_type = SCALING_NORMAL,
+#if defined(SYSTEMSERVICE_MOBILE_PLATFORM) || defined(ALICEHUB_MACOS)
+		.wait_vsync = true,
+#else
+		.wait_vsync = false,
+#endif
+		.record_pos_size = false,
+#ifdef SYSTEMSERVICE_MOBILE_PLATFORM
+		.minimize_by_full_screen_inactive = false,
+#else
+		.minimize_by_full_screen_inactive = true,
+#endif
+		.back_to_title_confirm = true,
+		.close_game_confirm = true,
+	};
+}
+
 static struct window_settings window_settings = {
 	.aspect_ratio = ASPECT_RATIO_NORMAL,
 	.scaling_type = SCALING_NORMAL,
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
+#if defined(SYSTEMSERVICE_MOBILE_PLATFORM) || defined(ALICEHUB_MACOS)
 	.wait_vsync = true,
 #else
 	.wait_vsync = false,
 #endif
 	.record_pos_size = false,
-#ifdef __ANDROID__
+#ifdef SYSTEMSERVICE_MOBILE_PLATFORM
 	.minimize_by_full_screen_inactive = false,
 #else
 	.minimize_by_full_screen_inactive = true,
@@ -306,6 +339,31 @@ enum window_settings_id {
 #define WAIT_VSYNC_JSON_KEY "wait_vsync"
 #endif
 
+static bool window_settings_uses_v14_layout(void)
+{
+	if (!ain || ain->version < 14)
+		return false;
+	int libno = ain_get_library(ain, "SystemService");
+	if (libno >= 0 && ain_get_library_function(ain, libno, "SetWaitVSyncMode") >= 0)
+		return false;
+	return true;
+}
+
+static int resolve_window_setting_id(int type)
+{
+	if (window_settings_uses_v14_layout()) {
+		switch (type) {
+		case 0: return WINDOW_SETTINGS_ASPECT_RATIO;
+		case 1: return WINDOW_SETTINGS_SCALING_TYPE;
+		case 2: return WINDOW_SETTINGS_MINIMIZE_BY_FULL_SCREEN_INACTIVE;
+		case 3: return WINDOW_SETTINGS_BACK_TO_TITLE_CONFIRM;
+		case 4: return WINDOW_SETTINGS_CLOSE_GAME_CONFIRM;
+		default: return -1;
+		}
+	}
+	return (type >= 0 && type <= WINDOW_SETTINGS_CLOSE_GAME_CONFIRM) ? type : -1;
+}
+
 static void save_window_settings(void)
 {
 	cJSON *root = cJSON_CreateObject();
@@ -314,78 +372,110 @@ static void save_window_settings(void)
 	cJSON_Delete(root);
 }
 
-void system_service_sync_wait_vsync(bool wait)
+#ifdef ALICEHUB_MACOS
+static uint32_t s_macos_presented_frames = 0;
+
+void system_service_note_frame_presented(void)
+{
+	if (s_macos_presented_frames < 1000000u)
+		s_macos_presented_frames++;
+}
+
+// macOS menu-bar VSync toggle: the caller has already applied it with
+// gfx_set_wait_vsync(); keep window_settings in sync and persist it.
+void system_service_persist_wait_vsync(bool wait)
 {
 	window_settings.wait_vsync = wait;
 	save_window_settings();
 }
+#endif
 
 static void load_window_settings(void)
 {
-	cJSON *root = load_json("WindowSetting.json");
-	if (!root)
-		return;
-	cJSON *v;
-	if ((v = cJSON_GetObjectItem(root, WAIT_VSYNC_JSON_KEY))) {
-		window_settings.wait_vsync = cJSON_IsTrue(v);
-		gfx_set_wait_vsync(window_settings.wait_vsync);
-	}
 #ifdef ALICEHUB_MACOS
-	else {
-		// Upgrade legacy WindowSetting.json ("wait_vsync") to WAIT_VSYNC_JSON_KEY
-		if ((v = cJSON_GetObjectItem(root, "wait_vsync")) && cJSON_IsTrue(v)) {
-			window_settings.wait_vsync = true;
-		}
-		gfx_set_wait_vsync(window_settings.wait_vsync);
-		cJSON_Delete(root);
-		save_window_settings();
-		return;
-	}
+	s_macos_presented_frames = 0;
+	window_settings.wait_vsync = true;
 #endif
-	cJSON_Delete(root);
+	if (!window_settings_uses_v14_layout()) {
+		cJSON *root = load_json("WindowSetting.json");
+		if (root) {
+			cJSON *v;
+			if ((v = cJSON_GetObjectItem(root, WAIT_VSYNC_JSON_KEY)))
+				window_settings.wait_vsync = cJSON_IsTrue(v);
+#ifdef ALICEHUB_MACOS
+			else {
+				// Default to true (60 FPS locked) unless WAIT_VSYNC_JSON_KEY was explicitly false
+				window_settings.wait_vsync = true;
+				save_window_settings();
+			}
+#endif
+			cJSON_Delete(root);
+		}
+#ifdef ALICEHUB_MACOS
+		else {
+			save_window_settings();
+		}
+#endif
+	}
+	gfx_set_wait_vsync(window_settings.wait_vsync);
 }
 
 static bool SystemService_SetWindowSetting(int type, int value)
 {
-	switch (type) {
+	bool vsync_changed = false;
+	int resolved = resolve_window_setting_id(type);
+	switch (resolved) {
 	case WINDOW_SETTINGS_ASPECT_RATIO:
 		window_settings.aspect_ratio = value;
 		break;
 	case WINDOW_SETTINGS_SCALING_TYPE:
 		window_settings.scaling_type = value;
 		break;
-	case WINDOW_SETTINGS_WAIT_VSYNC:
-		window_settings.wait_vsync = value;
-		gfx_set_wait_vsync(value);
+	case WINDOW_SETTINGS_WAIT_VSYNC: {
+		bool want = !!value;
+#ifdef ALICEHUB_MACOS
+		if (!want && window_settings.wait_vsync && s_macos_presented_frames < 30u) {
+			gfx_set_wait_vsync(true);
+			break;
+		}
+#endif
+		if (window_settings.wait_vsync != want) {
+			window_settings.wait_vsync = want;
+			gfx_set_wait_vsync(want);
+			vsync_changed = true;
+		}
 		break;
+	}
 	case WINDOW_SETTINGS_RECORD_POS_SIZE:
-		window_settings.record_pos_size = value;
+		window_settings.record_pos_size = !!value;
 		break;
 	case WINDOW_SETTINGS_MINIMIZE_BY_FULL_SCREEN_INACTIVE:
-#ifdef __ANDROID__
+#ifdef SYSTEMSERVICE_MOBILE_PLATFORM
 		(void)value;
 		window_settings.minimize_by_full_screen_inactive = false;
 #else
-		window_settings.minimize_by_full_screen_inactive = value;
+		window_settings.minimize_by_full_screen_inactive = !!value;
 #endif
 		break;
 	case WINDOW_SETTINGS_BACK_TO_TITLE_CONFIRM:
-		window_settings.back_to_title_confirm = value;
+		window_settings.back_to_title_confirm = !!value;
 		break;
 	case WINDOW_SETTINGS_CLOSE_GAME_CONFIRM:
-		window_settings.close_game_confirm = value;
+		window_settings.close_game_confirm = !!value;
 		break;
 	default:
 		WARNING("Invalid window setting type: %d", type);
 		return false;
 	}
-	save_window_settings();
+	if (vsync_changed)
+		save_window_settings();
 	return true;
 }
 
 static bool SystemService_GetWindowSetting(int type, int *value)
 {
-	switch (type) {
+	int resolved = resolve_window_setting_id(type);
+	switch (resolved) {
 	case WINDOW_SETTINGS_ASPECT_RATIO:
 		*value = window_settings.aspect_ratio;
 		break;
@@ -393,14 +483,16 @@ static bool SystemService_GetWindowSetting(int type, int *value)
 		*value = window_settings.scaling_type;
 		break;
 	case WINDOW_SETTINGS_WAIT_VSYNC:
+#ifdef ALICEHUB_MACOS
 		window_settings.wait_vsync = gfx_get_wait_vsync();
+#endif
 		*value = window_settings.wait_vsync;
 		break;
 	case WINDOW_SETTINGS_RECORD_POS_SIZE:
 		*value = window_settings.record_pos_size;
 		break;
 	case WINDOW_SETTINGS_MINIMIZE_BY_FULL_SCREEN_INACTIVE:
-#ifdef __ANDROID__
+#ifdef SYSTEMSERVICE_MOBILE_PLATFORM
 		*value = false;
 #else
 		*value = window_settings.minimize_by_full_screen_inactive;
@@ -681,6 +773,17 @@ static struct string *service_variable_get(struct service_variable **store, stru
 	return string_ref(v && !strcmp(v->key->text, key->text) ? v->value : &EMPTY_STRING);
 }
 
+static void service_variable_clear(struct service_variable **store)
+{
+	while (*store) {
+		struct service_variable *next = (*store)->next;
+		free_string((*store)->key);
+		free_string((*store)->value);
+		free(*store);
+		*store = next;
+	}
+}
+
 static void service_variable_erase(struct service_variable **store, struct string *key)
 {
 	store = service_variable_find(store, key->text);
@@ -696,6 +799,11 @@ static void service_variable_erase(struct service_variable **store, struct strin
 	static bool prefix##_IsExist(struct string *key) { return service_variable_exists(&store, key); } \
 	static void prefix##_Set(struct string *key, struct string *value) { service_variable_set(&store, key, value); } \
 	static struct string *prefix##_Get(struct string *key) { return service_variable_get(&store, key); } \
+	static void prefix##_Get_v8(struct string **out, struct string *key) { \
+		if (!out) return; \
+		if (*out) free_string(*out); \
+		*out = key ? service_variable_get(&store, key) : string_ref(&EMPTY_STRING); \
+	} \
 	static void prefix##_Erase(struct string *key) { service_variable_erase(&store, key); } \
 	static int prefix##_NumofKey(void) { \
 		int n = 0; for (struct service_variable *v = store; v; v = v->next) n++; return n; \
@@ -704,6 +812,14 @@ static void service_variable_erase(struct service_variable **store, struct strin
 		for (struct service_variable *v = store; v; v = v->next) \
 			if (!index--) return string_ref(v->value); \
 		return string_ref(&EMPTY_STRING); \
+	} \
+	static void prefix##_GetKey_v8(struct string **out, int index) { \
+		if (!out) return; \
+		if (*out) free_string(*out); \
+		for (struct service_variable *v = store; v; v = v->next) { \
+			if (!index--) { *out = string_ref(v->key); return; } \
+		} \
+		*out = string_ref(&EMPTY_STRING); \
 	}
 
 SERVICE_VARIABLE_FUNCTIONS(SystemVariable, system_variables)
@@ -792,15 +908,49 @@ static bool SystemService_IsViewResizableMode(void)
 
 static bool SystemService_SetWaitVSyncMode(int mode)
 {
-	window_settings.wait_vsync = !!mode;
-	gfx_set_wait_vsync(window_settings.wait_vsync);
-	save_window_settings();
+	bool want = !!mode;
+#ifdef ALICEHUB_MACOS
+	if (!want && window_settings.wait_vsync && s_macos_presented_frames < 30u) {
+		gfx_set_wait_vsync(true);
+		return true;
+	}
+#endif
+	if (window_settings.wait_vsync != want) {
+		window_settings.wait_vsync = want;
+		gfx_set_wait_vsync(want);
+		save_window_settings();
+	}
 	return true;
+}
+
+void system_service_sync_wait_vsync(bool wait_vsync)
+{
+#ifdef ALICEHUB_MACOS
+	// Ignore initial startup VSync=false push from imported PC GameConfig.asd
+	// when WindowSetting.json (wait_vsync_v2) has VSync enabled; once interactive
+	// frames are running, persist user in-game toggles to WindowSetting.json too.
+	if (!wait_vsync && window_settings.wait_vsync && s_macos_presented_frames < 30u) {
+		gfx_set_wait_vsync(true);
+		return;
+	}
+	if (window_settings.wait_vsync != wait_vsync) {
+		window_settings.wait_vsync = wait_vsync;
+		gfx_set_wait_vsync(wait_vsync);
+		save_window_settings();
+		return;
+	}
+	gfx_set_wait_vsync(wait_vsync);
+#else
+	window_settings.wait_vsync = wait_vsync;
+	gfx_set_wait_vsync(wait_vsync);
+#endif
 }
 
 static int SystemService_GetWaitVSyncMode(void)
 {
+#ifdef ALICEHUB_MACOS
 	window_settings.wait_vsync = gfx_get_wait_vsync();
+#endif
 	return window_settings.wait_vsync ? 1 : 0;
 }
 
@@ -870,8 +1020,14 @@ static struct string *SystemService_GetOSInfo(void)
 {
 #if defined(__ANDROID__)
 	return cstr_to_string("Android");
+#elif defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+	return cstr_to_string("iOS");
+#elif defined(__SWITCH__)
+	return cstr_to_string("Nintendo Switch");
 #elif defined(_WIN32)
 	return cstr_to_string("Windows");
+#elif defined(__APPLE__)
+	return cstr_to_string("macOS");
 #elif defined(__linux__)
 	return cstr_to_string("Linux");
 #else
@@ -879,11 +1035,51 @@ static struct string *SystemService_GetOSInfo(void)
 #endif
 }
 
+static bool SystemService_GetOSInfo_ref(struct string **out)
+{
+	if (!out)
+		return false;
+	if (*out)
+		free_string(*out);
+	*out = SystemService_GetOSInfo();
+	return true;
+}
+
+static void *SystemService_ResolveGetOSInfo(const struct ain_hll_function *f)
+{
+	if (f->nr_arguments == 1 && f->arguments[0].type.data == AIN_REF_STRING
+			&& (f->return_type.data == AIN_VOID || f->return_type.data == AIN_BOOL))
+		return SystemService_GetOSInfo_ref;
+	if (f->nr_arguments == 0 && f->return_type.data == AIN_STRING)
+		return SystemService_GetOSInfo;
+	return NULL;
+}
+
 static struct string *SystemService_GetScreenInfo(void)
 {
 	char buf[64];
 	snprintf(buf, sizeof(buf), "%dx%d", config.view_width, config.view_height);
 	return cstr_to_string(buf);
+}
+
+static bool SystemService_GetScreenInfo_ref(struct string **out)
+{
+	if (!out)
+		return false;
+	if (*out)
+		free_string(*out);
+	*out = SystemService_GetScreenInfo();
+	return true;
+}
+
+static void *SystemService_ResolveGetScreenInfo(const struct ain_hll_function *f)
+{
+	if (f->nr_arguments == 1 && f->arguments[0].type.data == AIN_REF_STRING
+			&& (f->return_type.data == AIN_VOID || f->return_type.data == AIN_BOOL))
+		return SystemService_GetScreenInfo_ref;
+	if (f->nr_arguments == 0 && f->return_type.data == AIN_STRING)
+		return SystemService_GetScreenInfo;
+	return NULL;
 }
 
 static void SystemService_GetCPUInfo(struct string **vendor, int *sig, int *flag, struct string **brand)
@@ -1041,28 +1237,74 @@ static void SystemService_BackupSaveFile(void)
 	nr_backup_save_files = 0;
 }
 
+static void system_service_clear_backup_files(void)
+{
+	for (int i = 0; i < nr_backup_save_files; i++)
+		free(backup_save_files[i]);
+	free(backup_save_files);
+	backup_save_files = NULL;
+	nr_backup_save_files = 0;
+}
+
 static bool SystemService_Save(struct page **out)
 {
 	if (!out)
 		return false;
 	int count = 0;
-	size_t byte_len = 4;
+	size_t var_bytes = 0;
 	for (struct service_variable *v = game_variables; v; v = v->next) {
 		count++;
-		byte_len += strlen(v->key->text) + 1 + strlen(v->value->text) + 1;
+		var_bytes += strlen(v->key->text) + 1 + strlen(v->value->text) + 1;
 	}
-	int nr_ints = (int)(byte_len / 4) + 1;
-	uint8_t *buf = xcalloc(nr_ints, 4);
-	size_t pos = 0;
-	LittleEndian_putDW(buf, pos, count);
-	pos += 4;
-	for (struct service_variable *v = game_variables; v; v = v->next) {
-		size_t klen = strlen(v->key->text) + 1;
-		memcpy(buf + pos, v->key->text, klen);
-		pos += klen;
-		size_t vlen = strlen(v->value->text) + 1;
-		memcpy(buf + pos, v->value->text, vlen);
-		pos += vlen;
+	size_t bak_bytes = 0;
+	for (int i = 0; i < nr_backup_save_files; i++)
+		bak_bytes += strlen(backup_save_files[i]) + 1;
+
+	size_t byte_len;
+	uint8_t *buf;
+	int nr_ints;
+	if (count == 0 && nr_backup_save_files > 0) {
+		/* Native System 4.3 (Dohna Dohna) SystemService.Save format:
+		 *   i32 version(1), u8 flag(0), i32 nr_backup_files, cstr backup_files[], 0..3 zero pad.
+		 */
+		byte_len = 9 + bak_bytes;
+		nr_ints = (int)((byte_len + 3) / 4);
+		buf = xcalloc((size_t)nr_ints, 4);
+		LittleEndian_putDW(buf, 0, 1);
+		buf[4] = 0;
+		LittleEndian_putDW(buf, 5, nr_backup_save_files);
+		size_t pos = 9;
+		for (int i = 0; i < nr_backup_save_files; i++) {
+			size_t slen = strlen(backup_save_files[i]) + 1;
+			memcpy(buf + pos, backup_save_files[i], slen);
+			pos += slen;
+		}
+	} else {
+		/* Legacy xsystem4 game_variables format, plus optional "SSBK" trailer when backups exist. */
+		byte_len = 4 + var_bytes + (nr_backup_save_files > 0 ? (8 + bak_bytes) : 0);
+		nr_ints = (int)((byte_len + 3) / 4);
+		buf = xcalloc((size_t)nr_ints, 4);
+		size_t pos = 0;
+		LittleEndian_putDW(buf, pos, count);
+		pos += 4;
+		for (struct service_variable *v = game_variables; v; v = v->next) {
+			size_t klen = strlen(v->key->text) + 1;
+			memcpy(buf + pos, v->key->text, klen);
+			pos += klen;
+			size_t vlen = strlen(v->value->text) + 1;
+			memcpy(buf + pos, v->value->text, vlen);
+			pos += vlen;
+		}
+		if (nr_backup_save_files > 0) {
+			memcpy(buf + pos, "SSBK", 4);
+			LittleEndian_putDW(buf, pos + 4, nr_backup_save_files);
+			pos += 8;
+			for (int i = 0; i < nr_backup_save_files; i++) {
+				size_t slen = strlen(backup_save_files[i]) + 1;
+				memcpy(buf + pos, backup_save_files[i], slen);
+				pos += slen;
+			}
+		}
 	}
 	union vm_value dim = { .i = nr_ints };
 	struct page *page = alloc_array(1, &dim, AIN_ARRAY_INT, 0, false);
@@ -1077,6 +1319,53 @@ static bool SystemService_Save(struct page **out)
 	return true;
 }
 
+static bool system_service_load_backup_list(const uint8_t *buf, size_t cap, size_t start_pos, int32_t nr_files)
+{
+	if (nr_files < 0 || nr_files > 100000)
+		return false;
+	size_t pos = start_pos;
+	for (int32_t i = 0; i < nr_files; i++) {
+		const uint8_t *nul = memchr(buf + pos, 0, cap - pos);
+		if (!nul)
+			return false;
+		pos = (size_t)(nul - buf) + 1;
+	}
+	if (cap - pos > 3)
+		return false;
+	for (size_t i = pos; i < cap; i++) {
+		if (buf[i] != 0)
+			return false;
+	}
+
+	system_service_clear_backup_files();
+	if (nr_files > 0) {
+		backup_save_files = xcalloc((size_t)nr_files, sizeof(*backup_save_files));
+		pos = start_pos;
+		for (int32_t i = 0; i < nr_files; i++) {
+			const char *s = (const char *)(buf + pos);
+			size_t slen = strlen(s);
+			backup_save_files[nr_backup_save_files++] = xstrdup(s);
+			pos += slen + 1;
+		}
+	}
+	return true;
+}
+
+static bool system_service_load_native_pc(const uint8_t *buf, size_t cap)
+{
+	/* Native System 4.3 (Dohna Dohna) SystemService.Save/Load format:
+	 *   i32 version(1), u8 flag(0/1), i32 nr_backup_files, cstr backup_files[nr_backup_files], 0..3 zero pad.
+	 */
+	if (cap < 9)
+		return false;
+	int32_t version = (int32_t)LittleEndian_getDW(buf, 0);
+	uint8_t flag = buf[4];
+	int32_t nr_files = (int32_t)LittleEndian_getDW(buf, 5);
+	if (version != 1 || flag > 1)
+		return false;
+	return system_service_load_backup_list(buf, cap, 9, nr_files);
+}
+
 static bool SystemService_Load(struct page **in)
 {
 	if (!in || !*in)
@@ -1087,15 +1376,13 @@ static bool SystemService_Load(struct page **in)
 	uint8_t *buf = xmalloc(cap);
 	for (int i = 0; i < (*in)->nr_vars; i++)
 		LittleEndian_putDW(buf, i * 4, (*in)->values[i].i);
+	if (system_service_load_native_pc(buf, cap)) {
+		free(buf);
+		return true;
+	}
 	int count = LittleEndian_getDW(buf, 0);
 	size_t pos = 4;
-	while (game_variables) {
-		struct service_variable *next = game_variables->next;
-		free_string(game_variables->key);
-		free_string(game_variables->value);
-		free(game_variables);
-		game_variables = next;
-	}
+	service_variable_clear(&game_variables);
 	for (int i = 0; i < count && pos < cap; i++) {
 		const void *knul = memchr(buf + pos, 0, cap - pos);
 		if (!knul) break;
@@ -1112,8 +1399,46 @@ static bool SystemService_Load(struct page **in)
 		free_string(ks);
 		free_string(vs);
 	}
+	system_service_clear_backup_files();
+	if (pos + 8 <= cap && memcmp(buf + pos, "SSBK", 4) == 0) {
+		int32_t nr_files = (int32_t)LittleEndian_getDW(buf, pos + 4);
+		system_service_load_backup_list(buf, cap, pos + 8, nr_files);
+	}
 	free(buf);
 	return true;
+}
+
+static void SystemService_ModuleFini(void)
+{
+	input_reset_close_hook();
+	for (int i = 0; i < nr_backup_save_files; i++)
+		free(backup_save_files[i]);
+	free(backup_save_files);
+	backup_save_files = NULL;
+	nr_backup_save_files = 0;
+#ifndef __ANDROID__
+	if (previous_title) {
+		if (sdl.window)
+			SDL_SetWindowTitle(sdl.window, previous_title);
+		free(previous_title);
+		previous_title = NULL;
+	}
+#endif
+	window_settings = window_settings_defaults();
+	hide_mouse_cursor_by_game = false;
+	mouse_cursor_config[0] = 0;
+	mouse_cursor_config[1] = 0;
+	mouse_cursor_config[2] = 3000;
+	view_resizable_mode = false;
+	show_mipmap_level = false;
+	resizable_user_control = false;
+}
+
+void system_service_end_session(void)
+{
+	service_variable_clear(&system_variables);
+	service_variable_clear(&game_variables);
+	SystemService_ModuleFini();
 }
 
 HLL_LIBRARY(SystemService,
@@ -1121,6 +1446,7 @@ HLL_LIBRARY(SystemService,
 	    SERVICE_VARIABLE_EXPORTS(SystemVariable),
 	    SERVICE_VARIABLE_EXPORTS(GameVariable),
 	    HLL_EXPORT(_ModuleInit, SystemService_ModuleInit),
+	    HLL_EXPORT(_ModuleFini, SystemService_ModuleFini),
 	    HLL_EXPORT(GetMixerNumof, mixer_get_numof),
 	    HLL_EXPORT(GetMixerName, SystemService_GetMixerName),
 	    HLL_EXPORT(GetMixerVolume, mixer_get_volume),
@@ -1177,8 +1503,8 @@ HLL_LIBRARY(SystemService,
 	    HLL_EXPORT(RenderToSurfaceImageByScale, SystemService_RenderToSurfaceImageByScale),
 	    HLL_EXPORT(GetCPUInfo, SystemService_GetCPUInfo),
 	    HLL_EXPORT(GetMemoryInfo, SystemService_GetMemoryInfo),
-	    HLL_EXPORT(GetOSInfo, SystemService_GetOSInfo),
-	    HLL_EXPORT(GetScreenInfo, SystemService_GetScreenInfo),
+	    HLL_OVERLOAD(GetOSInfo, SystemService_ResolveGetOSInfo),
+	    HLL_OVERLOAD(GetScreenInfo, SystemService_ResolveGetScreenInfo),
 	    HLL_EXPORT(Debug_GetUseMemorySize, SystemService_Debug_GetUseMemorySize),
 	    HLL_EXPORT(Debug_GetUseVideoMemorySize, SystemService_Debug_GetUseVideoMemorySize),
 	    HLL_EXPORT(Debug_SetShowMipmapLevel, SystemService_Debug_SetShowMipmapLevel),
@@ -1264,5 +1590,25 @@ static void SystemService_PreLink(void)
 	if (fun && fun->nr_arguments == 1) {
 		static_library_replace(&lib_SystemService, "IsResetOnce",
 				SystemService_IsResetOnce_Drapeko);
+	}
+	fun = get_fun(libno, "GameVariable_Get");
+	if (fun && fun->return_type.data == AIN_VOID && fun->nr_arguments == 2) {
+		static_library_replace(&lib_SystemService, "GameVariable_Get",
+				GameVariable_Get_v8);
+	}
+	fun = get_fun(libno, "GameVariable_GetKey");
+	if (fun && fun->return_type.data == AIN_VOID && fun->nr_arguments == 2) {
+		static_library_replace(&lib_SystemService, "GameVariable_GetKey",
+				GameVariable_GetKey_v8);
+	}
+	fun = get_fun(libno, "SystemVariable_Get");
+	if (fun && fun->return_type.data == AIN_VOID && fun->nr_arguments == 2) {
+		static_library_replace(&lib_SystemService, "SystemVariable_Get",
+				SystemVariable_Get_v8);
+	}
+	fun = get_fun(libno, "SystemVariable_GetKey");
+	if (fun && fun->return_type.data == AIN_VOID && fun->nr_arguments == 2) {
+		static_library_replace(&lib_SystemService, "SystemVariable_GetKey",
+				SystemVariable_GetKey_v8);
 	}
 }

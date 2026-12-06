@@ -18,6 +18,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "system4/file.h"
 #include "system4/little_endian.h"
@@ -31,6 +37,72 @@
 static bool vs_read = false;
 static bool vs_from_gamedir = false;
 static FILE *vs_file = NULL;
+static char *vs_target_path = NULL;
+static char *vs_tmp_path = NULL;
+static bool vs_write_error = false;
+
+static void vsfile_cleanup_paths(bool remove_tmp)
+{
+	if (vs_tmp_path) {
+		if (remove_tmp)
+			remove_utf8(vs_tmp_path);
+		free(vs_tmp_path);
+		vs_tmp_path = NULL;
+	}
+	if (vs_target_path) {
+		free(vs_target_path);
+		vs_target_path = NULL;
+	}
+	vs_write_error = false;
+}
+
+static bool vsfile_finish_close(bool commit_writes)
+{
+	if (!vs_file) {
+		vsfile_cleanup_paths(true);
+		return false;
+	}
+	if (vs_read || !vs_target_path || !vs_tmp_path) {
+		fclose(vs_file);
+		vs_file = NULL;
+		vsfile_cleanup_paths(true);
+		return true;
+	}
+	bool ok = commit_writes && !vs_write_error && !ferror(vs_file) && fflush(vs_file) == 0;
+#ifdef _WIN32
+	if (ok && _commit(_fileno(vs_file)) != 0)
+		ok = false;
+#else
+	if (ok && fsync(fileno(vs_file)) != 0 && errno != EINVAL && errno != EROFS)
+		ok = false;
+#endif
+	if (fclose(vs_file) != 0)
+		ok = false;
+	vs_file = NULL;
+	if (ok) {
+#ifdef _WIN32
+		remove_utf8(vs_target_path);
+#endif
+		if (rename(vs_tmp_path, vs_target_path) == 0) {
+#ifndef _WIN32
+			char *p_copy = xstrdup(vs_target_path);
+			char *parent = path_dirname(p_copy);
+			if (parent && parent[0]) {
+				int dfd = open(parent, O_RDONLY);
+				if (dfd >= 0) {
+					(void)fsync(dfd);
+					close(dfd);
+				}
+			}
+			free(p_copy);
+#endif
+			vsfile_cleanup_paths(false);
+			return true;
+		}
+	}
+	vsfile_cleanup_paths(true);
+	return false;
+}
 
 enum vsf_valuetype {
 	VSF_BYTE = 0,
@@ -43,6 +115,7 @@ static bool vsf_write(const void *ptr, size_t size)
 {
 	if (fwrite(ptr, size, 1, vs_file) != 1) {
 		WARNING("fwrite failed: %s", strerror(errno));
+		vs_write_error = true;
 		return false;
 	}
 	return true;
@@ -91,17 +164,31 @@ static bool vsfile_open(struct string *filename, bool read)
 	char *u = savedir_path(filename->text);
 	if (vs_file) {
 		WARNING("VSFile is already opened");
-		fclose(vs_file);
-		vs_file = NULL;
+		vsfile_finish_close(true);
 	}
 	vs_read = read;
 	vs_from_gamedir = false;
+	vs_write_error = false;
 	if (!read) {
-		char *dir = path_dirname(u);
+		char *u_copy = xstrdup(u);
+		char *dir = path_dirname(u_copy);
 		if (dir && *dir)
 			mkdir_p(dir);
+		free(u_copy);
+		size_t ulen = strlen(u);
+		vs_tmp_path = xmalloc(ulen + 32);
+#ifdef _WIN32
+		snprintf(vs_tmp_path, ulen + 32, "%s.tmp", u);
+#else
+		snprintf(vs_tmp_path, ulen + 32, "%s.tmp.%d", u, (int)getpid());
+#endif
+		vs_target_path = xstrdup(u);
+		vs_file = file_open_utf8(vs_tmp_path, "wb");
+		if (!vs_file)
+			vsfile_cleanup_paths(false);
+	} else {
+		vs_file = file_open_utf8(u, "rb");
 	}
-	vs_file = file_open_utf8(u, read ? "rb" : "wb");
 	if (!vs_file && read) {
 		char *gu = gamedir_path_icase(filename->text);
 		if (gu) {
@@ -120,10 +207,8 @@ static bool vsfile_open(struct string *filename, bool read)
 
 static void VSFile_ModuleFini(void)
 {
-	if (vs_file) {
-		fclose(vs_file);
-		vs_file = NULL;
-	}
+	if (vs_file)
+		vsfile_finish_close(true);
 	vs_from_gamedir = false;
 }
 
@@ -132,8 +217,7 @@ static bool VSFile_OpenForWrite(struct string *filename)
 	if (!vsfile_open(filename, false))
 		return false;
 	if (!vsf_write("VSF\0\0\0\0", 8)) {
-		fclose(vs_file);
-		vs_file = NULL;
+		vsfile_finish_close(false);
 		vs_from_gamedir = false;
 		return false;
 	}
@@ -146,8 +230,7 @@ static bool VSFile_OpenForRead(struct string *filename)
 		return false;
 	uint8_t hdr[8];
 	if (!vsf_read(hdr, 8) || memcmp(hdr, "VSF\0\0\0\0", 8)) {
-		fclose(vs_file);
-		vs_file = NULL;
+		vsfile_finish_close(false);
 		vs_from_gamedir = false;
 		return false;
 	}
@@ -157,8 +240,9 @@ static bool VSFile_OpenForRead(struct string *filename)
 static bool VSFile_Close(void)
 {
 	if (vs_file) {
-		fclose(vs_file);
-		vs_file = NULL;
+		bool ok = vsfile_finish_close(true);
+		vs_from_gamedir = false;
+		return ok;
 	} else {
 		WARNING("VSFILE is already closed");
 	}

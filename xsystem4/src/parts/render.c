@@ -51,6 +51,35 @@ static struct {
 } parts_shader;
 
 uint64_t parts_render_gen = 1;
+float parts_message_window_mul_color_rate = 1.0f;
+float parts_message_window_alpha_rate = 1.0f;
+
+static bool parts_has_message_window_effect_link(struct parts *parts)
+{
+	for (struct parts *a = parts; a; a = a->parent) {
+		if (a->message_window_effect_link)
+			return true;
+	}
+	return false;
+}
+
+static uint8_t scale_u8_rate(uint8_t value, float rate)
+{
+	long scaled = lroundf((float)value * rate);
+	if (scaled < 0)
+		return 0;
+	if (scaled > 255)
+		return 255;
+	return (uint8_t)scaled;
+}
+
+static void apply_message_window_effect(struct parts_params *params)
+{
+	params->alpha = scale_u8_rate(params->alpha, parts_message_window_alpha_rate);
+	params->multiply_color.r = scale_u8_rate(params->multiply_color.r, parts_message_window_mul_color_rate);
+	params->multiply_color.g = scale_u8_rate(params->multiply_color.g, parts_message_window_mul_color_rate);
+	params->multiply_color.b = scale_u8_rate(params->multiply_color.b, parts_message_window_mul_color_rate);
+}
 
 static bool parts_pass_active = false;
 static GLuint pass_tex0 = 0;
@@ -132,6 +161,11 @@ void parts_render_pass_end(void)
 	}
 	if (pass_draw_filter != PARTS_DRAW_FILTER_NORMAL) {
 		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+	}
+	if (pass_tex1 != 0) {
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		pass_tex1 = 0;
 	}
 	glActiveTexture(GL_TEXTURE0);
 	if (parts_shader.shader.vertex_pos >= 0)
@@ -508,14 +542,51 @@ struct emitter_render_ud {
 	vec3 mul_color;
 };
 
+static void resolve_flat_cg_draw_tex(struct parts_flat *f, int cg_idx,
+		Texture *out_tex, Rectangle *out_sub)
+{
+	Texture *tex = &f->textures[cg_idx];
+	*out_tex = *tex;
+	*out_sub = (Rectangle){ 0, 0, TEX_LW(tex), TEX_LH(tex) };
+	if (!f->asset || !f->asset->base_atlas_idx || !f->asset->base_rects
+			|| (f->owns_texture && f->owns_texture[cg_idx]))
+		return;
+	int src_idx = cg_idx;
+	if (f->proxy_cg_names && f->proxy_cg_names[cg_idx]) {
+		int resolved = parts_flat_find_library(f->flat, f->proxy_cg_names[cg_idx]->text);
+		if (resolved >= 0 && (size_t)resolved < f->asset->nr_libraries)
+			src_idx = resolved;
+	}
+	if ((size_t)src_idx >= f->asset->nr_libraries)
+		return;
+	int aidx = f->asset->base_atlas_idx[src_idx];
+	if (aidx < 0 || (size_t)aidx >= f->asset->nr_talt_atlases)
+		return;
+	Texture *atlas = &f->asset->talt_atlases[aidx];
+	if (gfx_remap_texture(tex)) {
+		atlas->handle = tex->handle;
+		atlas->ctx_gen = tex->ctx_gen;
+	}
+	*out_tex = (Texture){
+		.handle = tex->handle,
+		.w = atlas->w,
+		.h = atlas->h,
+		.opaque = tex->opaque,
+		.ctx_gen = tex->ctx_gen,
+	};
+	*out_sub = f->asset->base_rects[src_idx];
+}
+
 static void render_emitter_particle_cb(const struct flat_emitter_particle *p,
 		void *ud)
 {
 	struct emitter_render_ud *d = ud;
 	if (p->cg_lib_idx < 0 || (size_t)p->cg_lib_idx >= d->f->nr_libraries)
 		return;
-	Texture *tex = &d->f->textures[p->cg_lib_idx];
-	if (!tex->handle)
+	Texture draw_tex;
+	Rectangle sub;
+	resolve_flat_cg_draw_tex(d->f, p->cg_lib_idx, &draw_tex, &sub);
+	if (!draw_tex.handle || sub.w <= 0 || sub.h <= 0)
 		return;
 
 	mat4 m = GLM_MAT4_IDENTITY_INIT;
@@ -533,11 +604,12 @@ static void render_emitter_particle_cb(const struct flat_emitter_particle *p,
 	// clip_z stays at the near plane.
 	glm_mat4_mul(d->transform, m, m);
 	m[0][2] = m[1][2] = m[2][2] = m[3][2] = 0.0f;
-	glm_scale(m, (vec3){ TEX_LW(tex), TEX_LH(tex), 1.0f });
+	if (sub.x || sub.y)
+		glm_translate(m, (vec3){ -(float)sub.x, -(float)sub.y, 0.0f });
+	glm_scale(m, (vec3){ (float)TEX_LW(&draw_tex), (float)TEX_LH(&draw_tex), 1.0f });
 
 	float blend_rate = d->parent_alpha * p->fade_alpha;
-	Rectangle rect = { 0, 0, TEX_LW(tex), TEX_LH(tex) };
-	parts_render_texture(tex, m, &rect, blend_rate,
+	parts_render_texture(&draw_tex, m, &sub, blend_rate,
 			d->add_color, d->mul_color, d->draw_filter, d->alpha_clipper);
 }
 
@@ -685,21 +757,25 @@ struct flat_draw_ctx {
 static void render_flat_layer(struct parts *parts, struct parts_flat *f,
 		struct flat_layer_state *state,
 		struct flat_timeline *timelines, size_t nr_timelines,
+		const int *timeline_lib_idx,
 		struct flat_draw_ctx *ctx, mat4 root,
 		struct flat_key_stack *key_stack);
 
-static void render_flat_cg(struct parts *parts, Texture *tex,
+static void render_flat_cg(struct parts *parts, struct parts_flat *f, int cg_idx,
 		const struct flat_key_data_graphic *key, struct flat_draw_ctx *ctx)
 {
-	if (!tex->handle)
+	Texture draw_tex;
+	Rectangle sub;
+	resolve_flat_cg_draw_tex(f, cg_idx, &draw_tex, &sub);
+	if (!draw_tex.handle || sub.w <= 0 || sub.h <= 0)
 		return;
 
 	mat4 render_m;
 	glm_mat4_copy(ctx->matrix, render_m);
 	// uk2 is the texture anchor in the 1..9 grid, independent of explicit origin.
 	if (key->uk2 >= 1 && key->uk2 <= 9) {
-		int width = key->area_width > 0 ? key->area_width : TEX_LW(tex);
-		int height = key->area_height > 0 ? key->area_height : TEX_LH(tex);
+		int width = key->area_width > 0 ? key->area_width : sub.w;
+		int height = key->area_height > 0 ? key->area_height : sub.h;
 		int anchor = key->uk2 - 1;
 		glm_translate(render_m, (vec3){-(anchor % 3) * width / 2.0f,
 				-(anchor / 3) * height / 2.0f, 0});
@@ -707,20 +783,28 @@ static void render_flat_cg(struct parts *parts, Texture *tex,
 	// Kill the Z-output row to pin clip_z at the near plane, avoiding
 	// near/far clipping of 3D-rotated sprites.
 	render_m[0][2] = render_m[1][2] = render_m[2][2] = render_m[3][2] = 0.0f;
-	// area_x/area_y select a sub-rectangle of the texture atlas, but
-	// should not shift the on-screen position. This translation cancels
-	// the offset that the sub-rect's top-left would otherwise introduce.
-	glm_translate(render_m, (vec3){ -(float)key->area_x, -(float)key->area_y, 0.0f });
-	glm_scale(render_m, (vec3){ TEX_LW(tex), TEX_LH(tex), 1.0f });
 
-	Rectangle rect;
+	Rectangle local_rect;
 	if (key->area_width && key->area_height) {
-		rect = (Rectangle){ key->area_x, key->area_y, key->area_width, key->area_height };
+		local_rect = (Rectangle){ key->area_x, key->area_y, key->area_width, key->area_height };
 	} else {
-		rect = (Rectangle){ 0, 0, TEX_LW(tex), TEX_LH(tex) };
+		local_rect = (Rectangle){ 0, 0, sub.w, sub.h };
 	}
+	int lx0 = max(0, local_rect.x);
+	int ly0 = max(0, local_rect.y);
+	int lx1 = min(sub.w, local_rect.x + local_rect.w);
+	int ly1 = min(sub.h, local_rect.y + local_rect.h);
+	if (lx1 <= lx0 || ly1 <= ly0)
+		return;
 
-	parts_render_texture(tex, render_m, &rect, ctx->alpha, ctx->add_color, ctx->mul_color,
+	// area_x/area_y select a sub-rectangle of the sprite (and sub.x/sub.y
+	// locate the sprite inside a shared TALT atlas), without shifting the
+	// on-screen position.
+	glm_translate(render_m, (vec3){ -(float)(key->area_x + sub.x), -(float)(key->area_y + sub.y), 0.0f });
+	glm_scale(render_m, (vec3){ (float)TEX_LW(&draw_tex), (float)TEX_LH(&draw_tex), 1.0f });
+
+	Rectangle atlas_rect = { sub.x + lx0, sub.y + ly0, lx1 - lx0, ly1 - ly0 };
+	parts_render_texture(&draw_tex, render_m, &atlas_rect, ctx->alpha, ctx->add_color, ctx->mul_color,
 			ctx->draw_filter, parts_get_effective_alpha_clipper(parts));
 }
 
@@ -754,7 +838,7 @@ static void render_flat_item(struct parts *parts, struct parts_flat *f,
 
 	switch (lib->type) {
 	case FLAT_LIB_CG:
-		render_flat_cg(parts, &f->textures[lib_idx], key, &ctx);
+		render_flat_cg(parts, f, lib_idx, key, &ctx);
 		break;
 	case FLAT_LIB_TIMELINE: {
 		struct flat_layer_state *child = state->children[tl_idx];
@@ -764,9 +848,12 @@ static void render_flat_item(struct parts *parts, struct parts_flat *f,
 			key_stack->timelines[d] = tl;
 			key_stack->locals[d] = local;
 			key_stack->instances[d] = 0;
+			const int *child_lib_idx = (f->asset && f->asset->lib_timeline_lib_idx
+					&& (size_t)lib_idx < f->asset->nr_libraries)
+					? f->asset->lib_timeline_lib_idx[lib_idx] : NULL;
 			render_flat_layer(parts, f, child,
 					lib->timeline.timelines, lib->timeline.nr_timelines,
-					&ctx, root, key_stack);
+					child_lib_idx, &ctx, root, key_stack);
 			key_stack->count--;
 		}
 		break;
@@ -774,7 +861,7 @@ static void render_flat_item(struct parts *parts, struct parts_flat *f,
 	case FLAT_LIB_STOP_MOTION: {
 		int cg_idx = parts_flat_stop_motion_get_cg_lib(f, lib_idx, local);
 		if (cg_idx >= 0 && (size_t)cg_idx < f->nr_libraries)
-			render_flat_cg(parts, &f->textures[cg_idx], key, &ctx);
+			render_flat_cg(parts, f, cg_idx, key, &ctx);
 		break;
 	}
 	case FLAT_LIB_EMITTER:
@@ -789,6 +876,7 @@ static void render_flat_item(struct parts *parts, struct parts_flat *f,
 static void render_flat_layer(struct parts *parts, struct parts_flat *f,
 		struct flat_layer_state *state,
 		struct flat_timeline *timelines, size_t nr_timelines,
+		const int *timeline_lib_idx,
 		struct flat_draw_ctx *ctx, mat4 root,
 		struct flat_key_stack *key_stack)
 {
@@ -806,7 +894,9 @@ static void render_flat_layer(struct parts *parts, struct parts_flat *f,
 		if (local < 0 || local >= tl->frame_count)
 			continue;
 
-		int lib_idx = parts_flat_find_library(f->flat, tl->library_name->text);
+		int lib_idx = timeline_lib_idx
+				? timeline_lib_idx[i]
+				: parts_flat_find_library(f->flat, tl->library_name->text);
 		if (lib_idx < 0)
 			continue;
 		if (f->flat->libraries[lib_idx].type == FLAT_LIB_EMITTER) {
@@ -838,6 +928,7 @@ static void parts_render_flat(struct parts *parts, struct parts_flat *f)
 	struct flat_key_stack key_stack = { .count = 0 };
 	render_flat_layer(parts, f, f->root_state,
 			f->flat->timelines, f->flat->nr_timelines,
+			f->asset ? f->asset->root_timeline_lib_idx : NULL,
 			&ctx, ctx.matrix, &key_stack);
 }
 
@@ -1050,6 +1141,9 @@ bool parts_sprite_is_fullscreen_opaque(struct sprite *sp)
 		return false;
 	if (parts->global.alpha < 255 || parts->draw_filter != PARTS_DRAW_FILTER_NORMAL)
 		return false;
+	if ((parts->message_box || parts_has_message_window_effect_link(parts)) &&
+			parts_message_window_alpha_rate < 1.0f)
+		return false;
 	if (parts_get_effective_alpha_clipper(parts) > 0)
 		return false;
 
@@ -1098,7 +1192,9 @@ bool parts_sprite_is_fullscreen_opaque(struct sprite *sp)
 					key->reverse_lr || key->reverse_tb ||
 					key->area_width != 0 || key->area_height != 0)
 				continue;
-			int lib_idx = parts_flat_find_library(f->flat, tl->library_name->text);
+			int lib_idx = (f->asset && f->asset->root_timeline_lib_idx && f->asset->flat == f->flat)
+				? f->asset->root_timeline_lib_idx[i]
+				: parts_flat_find_library(f->flat, tl->library_name->text);
 			if (lib_idx < 0 || (size_t)lib_idx >= f->nr_libraries)
 				continue;
 			if (f->flat->libraries[lib_idx].type == FLAT_LIB_STOP_MOTION) {
@@ -1181,10 +1277,11 @@ static void parts_render_message_key(struct parts *parts)
 {
 	struct parts_message_window *w = parts->message_box;
 	if (!w->key_show) return;
-	struct parts_state key = w->key_wait;
-	key.common.origin_offset.x = parts->states[0].common.origin_offset.x + w->key_x;
-	key.common.origin_offset.y = parts->states[0].common.origin_offset.y + w->key_y;
-	parts_render_state(parts, &key);
+	Point saved_offset = w->key_wait.common.origin_offset;
+	w->key_wait.common.origin_offset.x = parts->states[0].common.origin_offset.x + w->key_x;
+	w->key_wait.common.origin_offset.y = parts->states[0].common.origin_offset.y + w->key_y;
+	parts_render_state(parts, &w->key_wait);
+	w->key_wait.common.origin_offset = saved_offset;
 }
 
 static void parts_render_scrollbar(struct parts *parts)
@@ -1198,12 +1295,14 @@ static void parts_render_scrollbar(struct parts *parts)
 		int piece = order[i], index = parts_scrollbar_skin_state(s, piece);
 		Rectangle rect = rects[piece];
 		if (rect.w <= 0 || rect.h <= 0 || (piece == 2 && !parts_scrollbar_range(s))) continue;
-		struct parts_state state = s->skins[piece][index];
-		int skin_w = (state.type == PARTS_FLAT && state.flat.flat && state.flat.flat->hdr.width > 0)
-			? state.flat.flat->hdr.width : state.common.w;
-		int skin_h = (state.type == PARTS_FLAT && state.flat.flat && state.flat.flat->hdr.height > 0)
-			? state.flat.flat->hdr.height : state.common.h;
+		struct parts_state *state = &s->skins[piece][index];
+		int skin_w = (state->type == PARTS_FLAT && state->flat.flat && state->flat.flat->hdr.width > 0)
+			? state->flat.flat->hdr.width : state->common.w;
+		int skin_h = (state->type == PARTS_FLAT && state->flat.flat && state->flat.flat->hdr.height > 0)
+			? state->flat.flat->hdr.height : state->common.h;
 		if (skin_w <= 0 || skin_h <= 0) continue;
+		Point saved_offset = state->common.origin_offset;
+		Rectangle saved_area = state->common.surface_area;
 		struct parts proxy = *parts;
 		proxy.parent = parts;
 		proxy.position_is_ratio = false;
@@ -1217,25 +1316,25 @@ static void parts_render_scrollbar(struct parts *parts)
 		} else if (!custom_scale) {
 			proxy.local.scale.x = 1.f;
 			proxy.local.scale.y = 1.f;
-			if (piece == 3 && state.type == PARTS_CG) {
+			if (piece == 3 && state->type == PARTS_CG) {
 				// Sys43 clips a background skin to the track; it does not stretch it.
-				state.common.surface_area = (Rectangle){0, 0,
-					min(rect.w, state.common.w), min(rect.h, state.common.h)};
+				state->common.surface_area = (Rectangle){0, 0,
+					min(rect.w, state->common.w), min(rect.h, state->common.h)};
 			}
-		} else if (piece == 3 && state.type == PARTS_CG) {
+		} else if (piece == 3 && state->type == PARTS_CG) {
 			if (!s->horizontal) {
 				proxy.local.scale.x = (float)rect.w / skin_w;
-				if (state.common.h >= rect.h) {
+				if (state->common.h >= rect.h) {
 					proxy.local.scale.y = 1.f;
-					state.common.surface_area = (Rectangle){0, 0, state.common.w, rect.h};
+					state->common.surface_area = (Rectangle){0, 0, state->common.w, rect.h};
 				} else {
 					proxy.local.scale.y = (float)rect.h / skin_h;
 				}
 			} else {
 				proxy.local.scale.y = (float)rect.h / skin_h;
-				if (state.common.w >= rect.w) {
+				if (state->common.w >= rect.w) {
 					proxy.local.scale.x = 1.f;
-					state.common.surface_area = (Rectangle){0, 0, rect.w, state.common.h};
+					state->common.surface_area = (Rectangle){0, 0, rect.w, state->common.h};
 				} else {
 					proxy.local.scale.x = (float)rect.w / skin_w;
 				}
@@ -1244,8 +1343,10 @@ static void parts_render_scrollbar(struct parts *parts)
 			proxy.local.scale.x = (float)rect.w / skin_w;
 			proxy.local.scale.y = (float)rect.h / skin_h;
 		}
-		state.common.origin_offset = (Point){0, 0};
-		parts_render_state(&proxy, &state);
+		state->common.origin_offset = (Point){0, 0};
+		parts_render_state(&proxy, state);
+		state->common.origin_offset = saved_offset;
+		state->common.surface_area = saved_area;
 	}
 }
 
@@ -1279,47 +1380,70 @@ void parts_render(struct parts *parts)
 {
 	if (parts->textures_suspended || !parts_is_visible(parts))
 		return;
-	if (parts->scrollbar) {
-		parts_render_scrollbar(parts);
-		return;
-	}
-	struct parts_state *state = parts_display_state(parts);
 	if (parts->message_box) {
+		struct parts_state *state = parts_display_state(parts);
 		struct parts_message_window *w = parts->message_box;
-		struct parts p = *parts;
+		struct parts_params saved_global = parts->global;
 		if (!w->active) {
-			p.global.multiply_color.r = p.global.multiply_color.r * min(255, max(0, w->inactive_color[0])) / 255;
-			p.global.multiply_color.g = p.global.multiply_color.g * min(255, max(0, w->inactive_color[1])) / 255;
-			p.global.multiply_color.b = p.global.multiply_color.b * min(255, max(0, w->inactive_color[2])) / 255;
+			parts->global.multiply_color.r = parts->global.multiply_color.r * min(255, max(0, w->inactive_color[0])) / 255;
+			parts->global.multiply_color.g = parts->global.multiply_color.g * min(255, max(0, w->inactive_color[1])) / 255;
+			parts->global.multiply_color.b = parts->global.multiply_color.b * min(255, max(0, w->inactive_color[2])) / 255;
 		}
-		if (w->key_z < 0) parts_render_message_key(&p);
-		parts_render_state(&p, state);
+		if (w->key_z < 0) parts_render_message_key(parts);
+		struct parts_params fg_global = parts->global;
+		apply_message_window_effect(&parts->global);
+		if (parts->global.alpha > 0)
+			parts_render_state(parts, state);
+		parts->global = fg_global;
 		struct parts_text label = w->label.text;
 		int mode = w->text_origin >= 1 && w->text_origin <= 9 ? w->text_origin - 1 : 0;
 		label.common.origin_offset.x = state->common.origin_offset.x + w->text_area.x
 			+ (w->text_area.w - label.common.w) * (mode % 3) / 2;
 		label.common.origin_offset.y = state->common.origin_offset.y + w->text_area.y
 			+ (w->text_area.h - label.common.h) * (mode / 3) / 2;
-		parts_render_text(&p, &label, w);
-		if (w->key_z >= 0) parts_render_message_key(&p);
+		parts_render_text(parts, &label, w);
+		if (w->key_z >= 0) parts_render_message_key(parts);
+		parts->global = saved_global;
 		return;
 	}
-	struct parts_state checkbox_state;
+	bool effect_link = parts_has_message_window_effect_link(parts);
+	struct parts_params saved_global = parts->global;
+	if (effect_link) {
+		apply_message_window_effect(&parts->global);
+		if (parts->global.alpha == 0) {
+			parts->global = saved_global;
+			return;
+		}
+	}
+	if (parts->scrollbar) {
+		parts_render_scrollbar(parts);
+		if (effect_link)
+			parts->global = saved_global;
+		return;
+	}
+	struct parts_state *state = parts_display_state(parts);
 	struct parts_common *label_box = &state->common;
 	int label_width = state->common.w, label_height = state->common.h;
+	bool restore_checkbox_offset = false;
+	Point saved_checkbox_offset = {0};
 	if (parts->component_type == 1 && parts->widget) {
 		struct parts_widget *w = parts->widget;
 		struct parts_state *normal = w->enabled ? &parts->states[parts->state] : &w->disabled;
 		label_box = &normal->common;
 		parts_widget_get_size(parts, &label_width, &label_height);
-		checkbox_state = *state;
-		checkbox_state.common.origin_offset = normal->common.origin_offset;
-		checkbox_state.common.origin_offset.y += (label_height - state->common.h) / 2;
-		state = &checkbox_state;
+		saved_checkbox_offset = state->common.origin_offset;
+		state->common.origin_offset = normal->common.origin_offset;
+		state->common.origin_offset.y += (label_height - state->common.h) / 2;
+		restore_checkbox_offset = true;
 	}
 	parts_render_state(parts, state);
-	if (parts->component_type == 4 && parts->text_box_text->size && !parts->text_box_label)
+	if (restore_checkbox_offset)
+		state->common.origin_offset = saved_checkbox_offset;
+	if (parts->component_type == 4 && parts->text_box_text->size && !parts->text_box_label) {
+		bool resume_pass = parts_render_pass_suspend();
 		parts_text_box_set_display(parts, NULL);
+		parts_render_pass_resume(resume_pass);
+	}
 	if (parts->component_type == 4 && parts->text_box_label) {
 		struct parts_text label = parts->text_box_label->text;
 		label.common.origin_offset.x = label_box->origin_offset.x + 3;
@@ -1344,6 +1468,8 @@ void parts_render(struct parts *parts)
 			parts_render_text(parts, &label, NULL);
 		}
 	}
+	if (effect_link)
+		parts->global = saved_global;
 }
 
 void parts_render_family(struct parts *parts)

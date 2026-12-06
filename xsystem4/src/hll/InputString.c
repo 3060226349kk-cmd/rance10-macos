@@ -46,7 +46,7 @@ static void InputString_ClearResultString(void)
 
 static struct string *InputString_GetResultString(void)
 {
-	struct string *s = string_ref(result);
+	struct string *s = result ? string_ref(result) : string_ref(&EMPTY_STRING);
 	if (get_result_string_clears)
 		InputString_ClearResultString();
 	return s;
@@ -56,7 +56,7 @@ static void InputString_SetResultString(struct string *s)
 {
 	if (result)
 		free_string(result);
-	result = string_ref(s);
+	result = s ? string_ref(s) : string_ref(&EMPTY_STRING);
 }
 
 static void InputString_SetFont(int nSize, possibly_unused struct string *pIName, int nWeight)
@@ -81,10 +81,29 @@ static void InputString_End(void)
 	InputString_ClearResultString();
 }
 
+#define INPUTSTRING_MAX_BYTES 256
+
 static void handle_input(const char *text)
 {
+	if (!result)
+		result = string_ref(&EMPTY_STRING);
 	char *u = mai_utf2sjis(text, 0);
-	string_append_cstr(&result, u, strlen(u));
+	size_t avail = (size_t)result->size < INPUTSTRING_MAX_BYTES
+		? (INPUTSTRING_MAX_BYTES - (size_t)result->size)
+		: 0u;
+	size_t len = 0;
+	while (u[len] && u[len] != '\r' && u[len] != '\n') {
+		bool is_two = SJIS_2BYTE((uint8_t)u[len]) &&
+			u[len + 1] != '\0' && u[len + 1] != '\r' && u[len + 1] != '\n';
+		if (SJIS_2BYTE((uint8_t)u[len]) && !is_two)
+			break;
+		size_t step = is_two ? 2u : 1u;
+		if (len + step > avail)
+			break;
+		len += step;
+	}
+	if (len > 0)
+		string_append_cstr(&result, u, len);
 	free(u);
 	has_editing_text = false;
 }
@@ -99,8 +118,17 @@ static void handle_editing(const char *text, int start, int length)
 
 static void handle_key(int code)
 {
-	if (code == VK_BACK && !has_editing_text && result && result->size > 0)
-		string_pop_back(&result);
+	if (code == VK_BACK && !has_editing_text && result && result->size > 0) {
+		const char *p = result->text;
+		const char *last = p;
+		while (*p) {
+			last = p;
+			p = sjis_skip_char(p);
+		}
+		struct string *trimmed = make_string(result->text, (size_t)(last - result->text));
+		free_string(result);
+		result = trimmed;
+	}
 }
 
 static void InputString_OpenIME(void)
@@ -141,8 +169,22 @@ static void InputString_PreLink(void)
 	}
 }
 
+static void InputString_ModuleFini(void)
+{
+	InputString_CloseIME();
+	if (result) {
+		free_string(result);
+		result = NULL;
+	}
+	font_size = 0;
+	font_weight = 0;
+	pos = (Point){ 0, 0 };
+	get_result_string_clears = false;
+}
+
 HLL_LIBRARY(InputString,
 	    HLL_EXPORT(_PreLink, InputString_PreLink),
+	    HLL_EXPORT(_ModuleFini, InputString_ModuleFini),
 	    HLL_EXPORT(SetFont, InputString_SetFont),
 	    HLL_EXPORT(SetPos, InputString_SetPos),
 	    HLL_EXPORT(Begin, InputString_Begin),

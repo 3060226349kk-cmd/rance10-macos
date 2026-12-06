@@ -86,11 +86,7 @@ static void init_monster(struct monster *m)
 
 static char *utf_to_vm_or_sjis(const char *s, bool use_gbk)
 {
-	bool prev = sys4_text_is_gbk;
-	sys4_set_text_gbk(use_gbk);
-	char *res = utf2sjis(s, 0);
-	sys4_set_text_gbk(prev);
-	return res;
+	return utf2cjk(s, strlen(s), use_gbk);
 }
 
 static bool parse_monster_info(char *text, bool vm_is_gbk)
@@ -101,7 +97,7 @@ static bool parse_monster_info(char *text, bool vm_is_gbk)
 	for (;;) {
 		// Skip whitespaces and comments
 		for (;;) {
-			while (isspace(*text))
+			while (isspace((unsigned char)*text))
 				text++;
 			if (text[0] == '/' && text[1] == '/') {
 				char *newline = strchr(text, '\n');
@@ -216,8 +212,11 @@ static bool parse_monster_info(char *text, bool vm_is_gbk)
 	}
 }
 
+static void MonsterInfo_Release(void);
+
 static bool MonsterInfo_Load(struct string *filename)
 {
+	MonsterInfo_Release();
 	char *path = gamedir_path("Data/ReignData.red");
 	int error = ARCHIVE_SUCCESS;
 	struct archive *aar = (struct archive *)aar_open(path, MMAP_IF_64BIT, &error);
@@ -237,14 +236,11 @@ static bool MonsterInfo_Load(struct string *filename)
 
 	// We could parse the SJIS text directly, but convert it to UTF-8 for code
 	// clarity.
-	bool prev_gbk = sys4_text_is_gbk;
-	sys4_set_text_gbk(false);
 	char *sjis_text = xmalloc(dfile->size + 1);
 	memcpy(sjis_text, dfile->data, dfile->size);
 	sjis_text[dfile->size] = '\0';
-	char *text = sjis2utf(sjis_text, dfile->size);
-	bool ok = parse_monster_info(text, prev_gbk);
-	sys4_set_text_gbk(prev_gbk);
+	char *text = cjk2utf(sjis_text, dfile->size, false);
+	bool ok = parse_monster_info(text, sys4_text_is_gbk);
 	free(text);
 	free(sjis_text);
 	archive_free_data(dfile);

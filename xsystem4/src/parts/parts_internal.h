@@ -104,6 +104,7 @@ struct parts_text_char {
 struct parts_text_line {
 	struct parts_text_char *chars;
 	int nr_chars;
+	int cap_chars;
 	unsigned height;
 	float width;
 	int line_space;
@@ -137,10 +138,17 @@ struct parts_common {
 	int alpha_w, alpha_h;
 };
 
+struct parts_cg_asset;
+
 struct parts_cg {
 	struct parts_common common;
 	int no;
 	struct string *name;
+	struct parts_cg_asset *cg_asset;
+	int suspended_w;
+	int suspended_h;
+	uint64_t load_gen;
+	uint64_t async_gen;
 };
 
 struct parts_text {
@@ -183,6 +191,7 @@ struct parts_numeral_font {
 	enum parts_numeral_font_type type;
 	int cg_no;
 	int width[12];
+	struct string *cg_name;
 	Texture cg[12];
 };
 
@@ -417,7 +426,29 @@ struct flat_stop_motion_frames {
 	int count;
 };
 
-struct parts_flat_asset;
+struct parts_flat_asset {
+	char *name;
+	size_t name_len;
+	int ref;
+	struct flat *flat;
+	size_t nr_libraries;
+	Texture *base_textures;
+	Rectangle *base_rects;      // per-library UV sub-rect within atlas (or full texture)
+	int *base_atlas_idx;        // per-library index into talt_atlases, or -1 if standalone
+	Texture *talt_atlases;      // owned shared TALT atlas textures (deleted once on destroy)
+	size_t nr_talt_atlases;
+	struct flat_stop_motion_frames *stop_motion_frames;
+	int *root_timeline_lib_idx; // pre-resolved library index for flat->timelines[i]
+	int **lib_timeline_lib_idx; // per FLAT_LIB_TIMELINE library: pre-resolved timeline indices
+	int *emitter_cg_lib_idx;    // per FLAT_LIB_EMITTER library: pre-resolved CG/stop-motion index
+	int end_frame;
+	int width;
+	int height;
+	size_t vram_bytes;
+	bool origin_centered;
+	struct parts_flat_asset *prev;
+	struct parts_flat_asset *next;
+};
 
 struct parts_flat {
 	struct parts_common common;
@@ -557,6 +588,8 @@ struct parts_scrollbar {
 
 struct parts_message_window {
 	bool active, fixed, key_show;
+	bool use_read_color;
+	SDL_Color read_color;
 	int inactive_color[3], text_origin, text_speed, flat_wait_frame;
 	Rectangle text_area;
 	struct string *cg_name, *flat_name, *text, *function;
@@ -650,6 +683,7 @@ struct parts {
 	struct parts_motion_list motion;
 	int controller_no;
 	mat4 world_matrix;
+	mat4 committed_matrix;
 	uint64_t world_matrix_gen;
 	struct parts *world_matrix_self;
 };
@@ -739,8 +773,12 @@ void parts_common_free_alpha_mask(struct parts_common *common);
 void parts_common_set_alpha_from_cg(struct parts_common *common, const struct cg *cg);
 bool parts_common_check_alpha(struct parts_state *state, int px, int py);
 extern bool parts_message_window_show;
+extern float parts_message_window_mul_color_rate;
+extern float parts_message_window_alpha_rate;
 
 // for save.c
+struct page;
+bool PE_LoadPartsNative(int parts_no, struct page **buffer);
 void parts_list_resort(struct parts *parts);
 void parts_component_dirty(struct parts *parts);
 void parts_recalculate_hitbox(struct parts *parts);
@@ -749,6 +787,7 @@ void parts_widget_create(struct parts *parts);
 void parts_checkbox_create(struct parts *parts);
 void parts_widget_create_deferred(struct parts *parts, int type);
 void parts_widget_end_batch(struct parts *parts);
+const char *parts_utf8_to_cjk_literal_enc(const char *literal, bool gbk);
 const char *parts_utf8_to_cjk_literal(const char *literal);
 void parts_widget_free(struct parts *parts);
 void parts_widget_rebuild(struct parts *parts);
@@ -784,11 +823,20 @@ struct parts_texture_pixels {
 };
 
 void parts_state_reset(struct parts_state *state, enum parts_type type);
-void parts_state_resume_textures(struct parts_state *state);
+void parts_state_resume_textures(struct parts *parts, struct parts_state *state);
 void parts_state_discard_texture_backups(struct parts_state *state);
 int parts_copy_texture_pixels(struct parts_state *state, Texture *texture, struct parts_texture_pixels *out);
 bool parts_cg_set(struct parts *parts, struct parts_cg *cg, struct string *cg_name);
 bool parts_cg_set_by_index(struct parts *parts, struct parts_cg *cg, int cg_no);
+void parts_cg_suspend(struct parts_cg *cg);
+void parts_cg_resume(struct parts *parts, struct parts_cg *cg);
+void parts_cg_async_flush_part(int parts_no);
+void parts_cg_async_flush_all(void);
+bool PE_SetPartsCGThread(int parts_no, struct string *cg_name, int state);
+bool PE_IsThreadLoading(int parts_no, int state);
+bool PE_IsExistWorkerThread(void);
+void parts_set_mixed_display_text(bool enable);
+void parts_set_allow_mixed_display_text(bool allow);
 bool parts_uses_mixed_display_text(void);
 char *parts_prepare_display_text(const char *text);
 void parts_text_append(struct parts *parts, struct parts_text *t, struct string *text);
@@ -797,6 +845,8 @@ bool parts_animation_set_cg_by_index(struct parts *parts, struct parts_animation
 bool parts_animation_set_cg(struct parts *parts, struct parts_animation *anim,
 		struct string *cg_name, int start_no, int nr_frames, int frame_time);
 void parts_numeral_font_init(struct parts_numeral_font *font);
+int parts_load_numeral_font_separate_string(struct string *cg_name);
+int parts_load_numeral_font_combined_by_name(struct string *cg_name, int w[12]);
 bool parts_numeral_set_number(struct parts *parts, struct parts_numeral *num, int n);
 bool parts_gauge_set_cg(struct parts *parts, struct parts_gauge *g, struct string *cg_name);
 bool parts_gauge_set_cg_by_index(struct parts *parts, struct parts_gauge *g, int cg_no);
@@ -805,6 +855,7 @@ void parts_vgauge_set_rate(struct parts *parts, struct parts_gauge *g, float rat
 
 // text.c
 void parts_text_free(struct parts_text *t);
+void parts_text_end_session(void);
 const char *parts_text_append_char(struct parts_text *t, const char *str);
 void parts_text_update_dims(struct parts *parts, struct parts_text *t);
 struct string *parts_text_line_get(struct parts_text_line *line);
@@ -831,6 +882,10 @@ void parts_render_family(struct parts *parts);
 
 // motion.c
 void parts_clear_motion(struct parts *parts);
+void parts_motion_end_session(void);
+void parts_motion_restore_state(bool active, int t, int end_t);
+void parts_activity_end_session(void);
+void parts_scrollbar_end_session(void);
 void parts_add_motion(struct parts *parts, struct parts_motion *motion);
 
 // input.c
@@ -863,6 +918,7 @@ enum parts_message_type {
 	PARTS_MSG_DROP_LEAVE     = 13,
 	PARTS_MSG_KEY_TRIGGER    = 14,
 	PARTS_MSG_KEY_DOWN       = 15,
+	PARTS_MSG_KEY_PRESS      = 16,
 	PARTS_MSG_KEY_UP         = 17,
 	PARTS_MSG_FOCUS_IN       = 18,
 	PARTS_MSG_FOCUS_OUT      = 19,
@@ -888,6 +944,7 @@ bool parts_build_construction_process(struct parts *parts,
 		struct parts_construction_process *cproc);
 bool parts_clear_construction_process(struct parts_construction_process *cproc);
 void parts_cproc_cache_clear(void);
+void parts_cproc_set_cache_budget(size_t max_bytes, int max_count);
 
 // flash.c
 void parts_flash_free(struct parts_flash *f);
@@ -898,7 +955,10 @@ bool parts_flash_seek(struct parts_flash *f, int frame);
 // flat.c
 void parts_flat_free(struct parts_flat *f);
 void parts_flat_cache_clear(void);
+void parts_flat_set_idle_limit(int max_idle);
+void parts_flat_set_idle_vram_budget(size_t max_bytes);
 bool parts_flat_load(struct parts *parts, struct parts_flat *f, struct string *filename);
+bool parts_flat_is_origin_centered(const struct parts_flat *f);
 void parts_flat_recover_widget_skin(struct parts_flat *f, bool suspended);
 bool parts_flat_update(struct parts_flat *f, int passed_time);
 struct flat_layer_state *parts_flat_layer_state_new(size_t nr_timelines);
@@ -945,6 +1005,8 @@ struct flat_key_stack {
 	int locals[FLAT_MAX_ANCESTOR_DEPTH];
 	unsigned instances[FLAT_MAX_ANCESTOR_DEPTH];
 	int count;
+	struct parts_flat_asset *asset;
+	const int *timeline_lib_idx;
 };
 
 typedef void (*flat_emitter_particle_fn)(const struct flat_emitter_particle *p,
@@ -976,6 +1038,8 @@ void parts_update_layout_tree(struct parts *parts);
 struct text_style parts_get_effective_text_style(const struct text_style *src);
 struct text_style parts_get_effective_text_style_pct(const struct text_style *src, int pct);
 void parts_text_rerender_all(struct parts *parts, struct parts_text *t);
+void parts_text_set_cache_limit(int max_entries);
+void parts_text_flush_idle_glyphs(void);
 void parts_widget_rebuild_label(struct parts *parts);
 void parts_scrollbar_hitbox(struct parts *parts, int state, Rectangle *out_hitbox);
 struct parts_context *parts_get_back_scene(void);

@@ -148,9 +148,16 @@ struct RE_renderer {
 	int viewport_width;
 	int viewport_height;
 	GLuint program;
+	GLuint fbo;
+	GLuint fbo_color_tex;
+	GLuint fbo_depth_rbo;
+	int fbo_w;
+	int fbo_h;
 	GLuint depth_buffer;
 	struct shadow_renderer shadow;
 	struct outline_renderer outline;
+	struct RE_instance **sorted_instances;
+	int sorted_instances_cap;
 
 	// Uniform variable locations
 	GLint view_transform;

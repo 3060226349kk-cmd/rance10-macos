@@ -15,7 +15,9 @@
  */
 
 #include <math.h>
+#include <string.h>
 
+#include "system4/utfsjis.h"
 #include "gfx/font.h"
 #include "sact.h"
 #include "sprite.h"
@@ -117,6 +119,7 @@ static int NewFont_DrawChar(int sp_no, int c)
 	NewFont_metrics.x = NewFont_cursor.x;
 	NewFont_metrics.y = NewFont_cursor.y + NewFont_y_pad;
 	_gfx_render_text(t, text, &NewFont_metrics);
+	sprite_dirty(sp);
 	return 1;
 }
 
@@ -131,20 +134,54 @@ static int NewFont_DrawShadowChar(int sp_no, int c)
 	NewFont_shadow_metrics.x = NewFont_cursor.x;
 	NewFont_shadow_metrics.y = NewFont_cursor.y + NewFont_y_pad;
 	_gfx_render_text(t, text, &NewFont_shadow_metrics);
+	sprite_dirty(sp);
 	return 1;
+}
+
+static uint32_t newfont_decode_vm_char(int c)
+{
+	if (c <= 0)
+		return 0;
+	if ((c & ~0xff) == 0 && c < 0x80)
+		return (uint32_t)c;
+	char text[3] = { (char)(c & 0xff), (char)((c >> 8) & 0xff), 0 };
+	int unicode = 0;
+	if (mai_sjis_char2unicode(text, &unicode) && unicode > 0)
+		return (uint32_t)unicode;
+	return (uint32_t)c;
+}
+
+static uint32_t newfont_encode_sjis_code(int c)
+{
+	if (c <= 0)
+		return 0;
+	char text[3] = { (char)(c & 0xff), (char)((c >> 8) & 0xff), 0 };
+	return sjis_code(text);
 }
 
 static int NewFont_MeasureChar(int c1, int c2)
 {
 	struct font_size *size = NewFont_metrics.font_size;
-	//return lround(size->font->size_char_kerning(size, c1, c2));
-	return ceilf(size->font->size_char_kerning(size, c1, c2));
+	if (!size || !size->font)
+		return 0;
+	uint32_t u1 = size->font->charmap == CHARMAP_UNICODE ? newfont_decode_vm_char(c1) : newfont_encode_sjis_code(c1);
+	uint32_t u2 = size->font->charmap == CHARMAP_UNICODE ? newfont_decode_vm_char(c2) : newfont_encode_sjis_code(c2);
+	return ceilf(size->font->size_char_kerning(size, u1, u2));
 }
 
 // XXX: not used
 //static void NewFont_MultiplyAlphaByOriginalImageAlpha(int dst_sp, int dst_x, int dst_y, int src_sp, int src_x, int src_y, int w, int h)
 
+static void NewFont_ModuleFini(void)
+{
+	NewFont_cursor = (Point){ 0, 0 };
+	NewFont_y_pad = 0;
+	memset(&NewFont_metrics, 0, sizeof(NewFont_metrics));
+	memset(&NewFont_shadow_metrics, 0, sizeof(NewFont_shadow_metrics));
+}
+
 HLL_LIBRARY(NewFont,
+	HLL_EXPORT(_ModuleFini, NewFont_ModuleFini),
 	HLL_TODO_EXPORT(AlphaComposite, NewFont_AlphaComposite),
 	HLL_EXPORT(SetTextMetrics, NewFont_SetTextMetrics),
 	HLL_EXPORT(SetTextX, NewFont_SetTextX),

@@ -13,9 +13,37 @@ struct Rance10FieldSpec: Identifiable {
     var id: String { key }
 }
 
+struct Rance10GlobalFieldSpec: Identifiable {
+    let key: String
+    let label: String
+    let maxDefault: Double
+    var requiredSource: String? = nil
+    var isBatch: Bool = false
+    var isDecimal: Bool = false
+    var isFlag: Bool = false
+    var id: String { key }
+}
+
 enum Rance10Paths {
-    static let defaultGameRoot = NSString(string: "~/Projects/Rance10_CN").expandingTildeInPath
+    static let defaultGameRoot = NSString(string: "~/Projects/Gal/Rance/Rance10_CN").expandingTildeInPath
     private static let gameDirDefaultsKey = "Rance10GameDirectory"
+
+    static var appDisplayName: String {
+        if let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, !name.isEmpty {
+            return name
+        }
+        if let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String, !name.isEmpty {
+            return name
+        }
+        return "兰斯10"
+    }
+
+    static var isIsolatedTestMode: Bool {
+        if let override = ProcessInfo.processInfo.environment["RANCE10_HOME"], !override.isEmpty {
+            return true
+        }
+        return alicehub_macos_is_headless()
+    }
 
     static var appSupportRoot: URL {
         if let override = ProcessInfo.processInfo.environment["RANCE10_HOME"], !override.isEmpty {
@@ -49,6 +77,59 @@ enum Rance10Paths {
         appSupportRoot.appendingPathComponent("modifier_config.json")
     }
 
+    static var testDefaultsFile: URL {
+        appSupportRoot.appendingPathComponent("test_defaults.plist")
+    }
+
+    static var screenshotDir: URL {
+        FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("\(appDisplayName)截图", isDirectory: true)
+    }
+
+    // MARK: - Isolated Preferences (0 cfprefsd pollution under RANCE10_HOME / headless)
+
+    private static func readTestDefaultsDict() -> [String: Any] {
+        guard let data = try? Data(contentsOf: testDefaultsFile),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return [:]
+        }
+        return plist
+    }
+
+    static func prefObject(forKey key: String) -> Any? {
+        if isIsolatedTestMode {
+            return readTestDefaultsDict()[key]
+        }
+        return UserDefaults.standard.object(forKey: key)
+    }
+
+    static func prefString(forKey key: String) -> String? {
+        if isIsolatedTestMode {
+            return readTestDefaultsDict()[key] as? String
+        }
+        return UserDefaults.standard.string(forKey: key)
+    }
+
+    static func prefInt(forKey key: String) -> Int {
+        if isIsolatedTestMode {
+            return (readTestDefaultsDict()[key] as? NSNumber)?.intValue ?? 0
+        }
+        return UserDefaults.standard.integer(forKey: key)
+    }
+
+    static func setPref(_ value: Any, forKey key: String) {
+        if isIsolatedTestMode {
+            ensureDirectories()
+            var dict = readTestDefaultsDict()
+            dict[key] = value
+            if let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
+                try? data.write(to: testDefaultsFile, options: .atomic)
+            }
+            return
+        }
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
     static func ensureDirectories() {
         let fm = FileManager.default
         for dir in [appSupportRoot, saveDir, backupDir, logDir] {
@@ -64,7 +145,7 @@ enum Rance10Paths {
     }
 
     static func resolveGameDirectory() -> URL? {
-        if let saved = UserDefaults.standard.string(forKey: gameDirDefaultsKey) {
+        if let saved = prefString(forKey: gameDirDefaultsKey) {
             let url = URL(fileURLWithPath: saved, isDirectory: true)
             if isValidGameRoot(url) {
                 return url
@@ -72,7 +153,7 @@ enum Rance10Paths {
         }
         let defURL = URL(fileURLWithPath: defaultGameRoot, isDirectory: true)
         if isValidGameRoot(defURL) {
-            UserDefaults.standard.set(defURL.path, forKey: gameDirDefaultsKey)
+            setPref(defURL.path, forKey: gameDirDefaultsKey)
             return defURL
         }
         return promptForGameDirectory()
@@ -80,6 +161,10 @@ enum Rance10Paths {
 
     @discardableResult
     static func promptForGameDirectory() -> URL? {
+        if alicehub_macos_is_headless() {
+            fputs("HEADLESS: Rance10 game directory not found; refusing to open modal NSOpenPanel.\n", stderr)
+            return nil
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         app.activate(ignoringOtherApps: true)
@@ -93,7 +178,7 @@ enum Rance10Paths {
             return nil
         }
         if isValidGameRoot(chosen) {
-            UserDefaults.standard.set(chosen.path, forKey: gameDirDefaultsKey)
+            setPref(chosen.path, forKey: gameDirDefaultsKey)
             return chosen
         }
         let alert = NSAlert()
@@ -224,6 +309,7 @@ enum Rance10Bridge {
         "partyAtk": "部队基础攻击力",
         "partyAvailCount": "可出击人数",
         "partyIsFixStatus": "固定属性模式 (0/1)",
+        "allStatusPer": "批量统一全属性加成 %",
         "statusMaxPer": "全属性上限加成 %",
         "perHpUp": "HP 上限加成 %",
         "atkPerPhys": "物理攻击加成 %",
@@ -266,17 +352,49 @@ enum Rance10Bridge {
         "freeCitiesPArmy": "自由都市我军兵力",
         "freeCitiesEArmy": "自由都市魔军兵力",
         "freeCitiesState": "自由都市国家状态",
-        "countryPlayerArmy": "四国我军总兵力",
-        "countryEnemyArmy": "四国魔军总兵力",
-        "countryState": "四国总体状态",
-        "subArmy": "支援军团兵力",
+        "countryPlayerArmy": "四国我军兵力数组 [利,赫,赛,自]",
+        "countryEnemyArmy": "四国魔军兵力数组 [利,赫,赛,自]",
+        "countryState": "四国状态数组 [利,赫,赛,自]",
+        "subArmy": "支援军团数组 [残兵,矮人,将领,哈尼]",
         "subGeneral": "将领支援值",
         "subHanny": "哈尼支援值",
         "subDwarf": "矮人支援值",
         "subRemnant": "残兵支援值",
     ]
 
-    static let writableSaveKeys: Set<String> = Set(saveFieldLabels.keys)
+    static let arraySaveKeys: [String] = [
+        "countryState",
+        "countryPlayerArmy",
+        "countryEnemyArmy",
+        "subArmy",
+    ]
+
+    static let writableSaveKeys: Set<String> = Set(saveFieldLabels.keys).subtracting(arraySaveKeys)
+
+    static let globalSaveFields: [Rance10GlobalFieldSpec] = [
+        .init(key: "totalClearPoint", label: "周回 CP (totalClearPoint)", maxDefault: 999),
+        .init(key: "clearBPointMax", label: "第二部最高 CP (clearBPointMax)", maxDefault: 999),
+        .init(key: "AutoBattleMedal", label: "自动战斗勋章", maxDefault: 999),
+        .init(key: "AchievementPoint", label: "实绩点数", maxDefault: 999),
+        .init(key: "TotalClearCount", label: "总通关次数", maxDefault: 99),
+        .init(key: "Clear_A_Count", label: "A 路线通关次数", maxDefault: 99),
+        .init(key: "Clear_B_Count", label: "B 路线通关次数", maxDefault: 99),
+        .init(key: "Clear_C_Count", label: "C 路线通关次数", maxDefault: 99),
+        .init(key: "BestScore", label: "最高得分", maxDefault: 999_999),
+        .init(key: "LeaderSmallestTurn", label: "魔王最少回合", maxDefault: 1),
+        .init(key: "RealSmallestTurn", label: "第二部最少回合", maxDefault: 1),
+        .init(key: "CollectionClearB", label: "第二部通关标志 (0/1)", maxDefault: 1, isFlag: true),
+        .init(key: "OpenMonsterpedia", label: "魔物图鉴开启标志 (0/1)", maxDefault: 1, isFlag: true),
+        .init(key: "TrophyComplete", label: "实绩全达成标志 (0/1)", maxDefault: 1, isFlag: true),
+        .init(key: "CardComplete", label: "卡牌全收集标志 (0/1)", maxDefault: 1, isFlag: true),
+        .init(key: "gamePlayCount", label: "周回游玩次数", maxDefault: 50, requiredSource: "hasGlobal"),
+        .init(key: "itemStarRank", label: "装备星级上限", maxDefault: 20, requiredSource: "hasGlobal"),
+        .init(key: "leaderAtkRatio", label: "首领攻击倍率（支持小数）", maxDefault: 10, requiredSource: "hasCollection", isDecimal: true),
+        .init(key: "trophyExpBonus", label: "实绩经验加成 %", maxDefault: 9999, requiredSource: "hasCollection"),
+        .init(key: "trophyStatusMaxPer", label: "实绩属性上限加成 %", maxDefault: 999, requiredSource: "hasCollection"),
+        .init(key: "setAllCharRank", label: "批量设置全角色阶级", maxDefault: 10, requiredSource: "hasGlobal", isBatch: true),
+        .init(key: "setTakeOverCardCount", label: "批量设置继承卡张数", maxDefault: 99, requiredSource: "hasGlobal", isBatch: true),
+    ]
 
     private static let fontScaleDefaultsKey = "Rance10FontScalePct"
     private static let scrollScaleDefaultsKey = "Rance10ScrollbarScalePct"
@@ -285,16 +403,16 @@ enum Rance10Bridge {
     /// Renders runtime text and UI surfaces at 2x Retina density (3840x2160 internal FBO).
     /// Read once at launch; changes apply on next restart.
     static var supersampling: Bool {
-        get { UserDefaults.standard.object(forKey: supersamplingDefaultsKey) as? Bool ?? false }
-        set { UserDefaults.standard.set(newValue, forKey: supersamplingDefaultsKey) }
+        get { (Rance10Paths.prefObject(forKey: supersamplingDefaultsKey) as? NSNumber)?.boolValue ?? false }
+        set { Rance10Paths.setPref(newValue, forKey: supersamplingDefaultsKey) }
     }
 
     static func initializeModifierRuntime() {
         Rance10Paths.ensureDirectories()
         modifier_api_set_config_path(Rance10Paths.modifierConfigFile.path)
         modifier_api_set_ui_scale_game_key("Rance10")
-        let savedFont = UserDefaults.standard.integer(forKey: fontScaleDefaultsKey)
-        let savedScroll = UserDefaults.standard.integer(forKey: scrollScaleDefaultsKey)
+        let savedFont = Rance10Paths.prefInt(forKey: fontScaleDefaultsKey)
+        let savedScroll = Rance10Paths.prefInt(forKey: scrollScaleDefaultsKey)
         if savedFont > 0 || savedScroll > 0 {
             let f = savedFont > 0 ? savedFont : 100
             let s = savedScroll > 0 ? savedScroll : 100
@@ -333,8 +451,8 @@ enum Rance10Bridge {
     static func setUIScale(fontPct: Int, scrollbarPct: Int) {
         let f = min(max(fontPct, 75), 160)
         let s = min(max(scrollbarPct, 100), 300)
-        UserDefaults.standard.set(f, forKey: fontScaleDefaultsKey)
-        UserDefaults.standard.set(s, forKey: scrollScaleDefaultsKey)
+        Rance10Paths.setPref(f, forKey: fontScaleDefaultsKey)
+        Rance10Paths.setPref(s, forKey: scrollScaleDefaultsKey)
         modifier_api_set_ui_scale(Int32(f), Int32(s))
     }
 
@@ -360,12 +478,31 @@ enum Rance10Bridge {
         return num.intValue
     }
 
+    static func intArrayValue(_ any: Any?) -> [Int]? {
+        guard let arr = any as? [Any], !arr.isEmpty else { return nil }
+        var out: [Int] = []
+        out.reserveCapacity(arr.count)
+        for elem in arr {
+            guard let v = intValue(elem) else { return nil }
+            out.append(v)
+        }
+        return out
+    }
+
     static func sendLiveAction(_ payload: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let json = String(data: data, encoding: .utf8) else {
             return
         }
         modifier_api_apply_live_action(json)
+    }
+
+    static func isStreamerModeSupported(in state: [String: Any]) -> Bool {
+        guard let num = state["streamerModeSupported"] as? NSNumber,
+              CFGetTypeID(num) == CFBooleanGetTypeID() else {
+            return false
+        }
+        return num.boolValue
     }
 
     static func streamerModeEnabled(in state: [String: Any]) -> Bool {
@@ -415,7 +552,7 @@ enum Rance10Bridge {
             return []
         }
         return items.filter { url in
-            url.lastPathComponent.range(of: #"^LocalSave\d+\.asd$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            url.lastPathComponent.range(of: #"^(LocalSave\d+|\d{2,4})\.asd$"#, options: [.regularExpression, .caseInsensitive]) != nil
         }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
@@ -429,8 +566,60 @@ enum Rance10Bridge {
         return obj
     }
 
-    static func writeLocalSave(_ url: URL, changes: [String: Int]) throws {
+    @discardableResult
+    static func requireBackupIfSaveDataNonEmpty(reason: String) throws -> URL? {
+        Rance10Paths.ensureDirectories()
+        savedata_flush_on_background()
         let fm = FileManager.default
+        let items = ((try? fm.contentsOfDirectory(atPath: Rance10Paths.saveDir.path)) ?? [])
+            .filter { $0 != ".DS_Store" }
+        if items.isEmpty {
+            return nil
+        }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd_HHmmss_SSS"
+        var dstURL = Rance10Paths.backupDir.appendingPathComponent("SaveBackup_\(df.string(from: Date()))_\(reason).zip")
+        var suffix = 1
+        while fm.fileExists(atPath: dstURL.path) {
+            dstURL = Rance10Paths.backupDir.appendingPathComponent("SaveBackup_\(df.string(from: Date()))_\(suffix)_\(reason).zip")
+            suffix += 1
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        proc.arguments = ["-c", "-k", "--keepParent", Rance10Paths.saveDir.path, dstURL.path]
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            try? fm.removeItem(at: dstURL)
+            throw NSError(
+                domain: "Rance10SaveEditor",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "自动备份现有存档失败（无法启动 ditto：\(error.localizedDescription)），已中止覆盖以保护原存档。"]
+            )
+        }
+        let size = (try? fm.attributesOfItem(atPath: dstURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard proc.terminationStatus == 0, fm.fileExists(atPath: dstURL.path), size > 0 else {
+            try? fm.removeItem(at: dstURL)
+            throw NSError(
+                domain: "Rance10SaveEditor",
+                code: 11,
+                userInfo: [NSLocalizedDescriptionKey: "自动备份现有存档失败（ditto 退出码 \(proc.terminationStatus)），已中止后续写入以保护原存档。"]
+            )
+        }
+        return dstURL
+    }
+
+    @discardableResult
+    static func createSaveBackup(reason: String = "manual") -> URL? {
+        try? requireBackupIfSaveDataNonEmpty(reason: reason)
+    }
+
+    static func writeLocalSave(_ url: URL, changes: [String: Any]) throws {
+        let fm = FileManager.default
+        _ = try requireBackupIfSaveDataNonEmpty(reason: "local_edit")
         let bak = url.appendingPathExtension("mod.bak")
         if fm.fileExists(atPath: bak.path) {
             try fm.removeItem(at: bak)
@@ -444,12 +633,20 @@ enum Rance10Bridge {
     }
 
     static func readGlobalSaveSummary() -> [String: Any] {
+        let fm = FileManager.default
         let globalPath = Rance10Paths.saveDir.appendingPathComponent("GlobalSave.asd").path
         let collPath = Rance10Paths.saveDir.appendingPathComponent("Collection.asd").path
-        let g = FileManager.default.fileExists(atPath: globalPath) ? globalPath : ""
-        let c = FileManager.default.fileExists(atPath: collPath) ? collPath : ""
-        guard !g.isEmpty || !c.isEmpty,
-              let raw = modifier_api_read_global_save_summary(g, c) else {
+        let commonPath = Rance10Paths.saveDir.appendingPathComponent("CommonSystemData.sav").path
+        let hasG = fm.fileExists(atPath: globalPath)
+        let hasC = fm.fileExists(atPath: collPath)
+        let hasCSD = fm.fileExists(atPath: commonPath)
+        guard hasG || hasC || hasCSD else {
+            return [:]
+        }
+        // csd_resolve_path uses globalPath or collPath directory as anchor to find CommonSystemData.sav
+        let gArg = hasG ? globalPath : (hasCSD ? globalPath : "")
+        let cArg = hasC ? collPath : ""
+        guard let raw = modifier_api_read_global_save_summary(gArg, cArg) else {
             return [:]
         }
         defer { free(raw) }
@@ -462,57 +659,66 @@ enum Rance10Bridge {
 
     static func writeGlobalSave(changes: [String: Any]) throws {
         let fm = FileManager.default
-        _ = createSaveBackup(reason: "global_edit")
         let globalPath = Rance10Paths.saveDir.appendingPathComponent("GlobalSave.asd").path
         let collPath = Rance10Paths.saveDir.appendingPathComponent("Collection.asd").path
-        let g = fm.fileExists(atPath: globalPath) ? globalPath : globalPath
-        let c = fm.fileExists(atPath: collPath) ? collPath : ""
+        let commonPath = Rance10Paths.saveDir.appendingPathComponent("CommonSystemData.sav").path
+        let hasG = fm.fileExists(atPath: globalPath)
+        let hasC = fm.fileExists(atPath: collPath)
+        let hasCSD = fm.fileExists(atPath: commonPath)
+        guard hasG || hasC || hasCSD else {
+            throw NSError(
+                domain: "Rance10SaveEditor",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "存档目录中尚未生成 GlobalSave.asd / Collection.asd / CommonSystemData.sav"]
+            )
+        }
+        _ = try requireBackupIfSaveDataNonEmpty(reason: "global_edit")
+        let gArg = hasG ? globalPath : (hasCSD ? globalPath : "")
+        let cArg = hasC ? collPath : ""
         let data = try JSONSerialization.data(withJSONObject: changes)
         guard let json = String(data: data, encoding: .utf8),
-              modifier_api_write_global_save_mod(g, c, json) else {
-            throw NSError(domain: "Rance10SaveEditor", code: 2, userInfo: [NSLocalizedDescriptionKey: "写入全局存档失败"])
+              modifier_api_write_global_save_mod(gArg, cArg, json) else {
+            throw NSError(domain: "Rance10SaveEditor", code: 2, userInfo: [NSLocalizedDescriptionKey: "写入全局周回存档失败"])
         }
-    }
-
-    @discardableResult
-    static func createSaveBackup(reason: String = "manual") -> URL? {
-        Rance10Paths.ensureDirectories()
-        savedata_flush_on_background()
-        let fm = FileManager.default
-        let items = (try? fm.contentsOfDirectory(atPath: Rance10Paths.saveDir.path)) ?? []
-        if items.isEmpty {
-            return nil
-        }
-        let df = DateFormatter()
-        df.dateFormat = "yyyyMMdd_HHmmss"
-        let zipName = "SaveBackup_\(df.string(from: Date()))_\(reason).zip"
-        let dstURL = Rance10Paths.backupDir.appendingPathComponent(zipName)
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        proc.arguments = ["-c", "-k", "--keepParent", Rance10Paths.saveDir.path, dstURL.path]
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            return proc.terminationStatus == 0 ? dstURL : nil
-        } catch {
-            return nil
-        }
+        savedata_set_skip_global_flush_on_exit(true)
     }
 
     static func importExternalSaves(from folder: URL) throws -> Int {
         Rance10Paths.ensureDirectories()
-        _ = createSaveBackup(reason: "before_import")
         let fm = FileManager.default
         let allowedExts: Set<String> = ["asd", "vsf", "sav", "rsm", "qnt"]
-        let entries = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey])
+
+        var scanFolder = folder
+        let topEntries = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey])) ?? []
+        let hasTopLevelSave = topEntries.contains { url in
+            allowedExts.contains(url.pathExtension.lowercased()) &&
+                ((try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true)
+        }
+        if !hasTopLevelSave {
+            let subSave = folder.appendingPathComponent("SaveData", isDirectory: true)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: subSave.path, isDirectory: &isDir), isDir.boolValue {
+                scanFolder = subSave
+            }
+        }
+
+        let entries = try fm.contentsOfDirectory(at: scanFolder, includingPropertiesForKeys: [.isRegularFileKey])
+        let candidates = entries.filter { url in
+            allowedExts.contains(url.pathExtension.lowercased()) &&
+                ((try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true)
+        }
+        if candidates.isEmpty {
+            throw NSError(
+                domain: "Rance10SaveEditor",
+                code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "所选目录（及其 SaveData 子目录）中未找到可导入的存档文件（.asd / .sav / .vsf / .rsm / .qnt）。"]
+            )
+        }
+
+        _ = try requireBackupIfSaveDataNonEmpty(reason: "before_import")
         var unreadable: [String] = []
         var copied = 0
-        for src in entries {
-            let ext = src.pathExtension.lowercased()
-            guard allowedExts.contains(ext) else { continue }
-            let vals = try? src.resourceValues(forKeys: [.isRegularFileKey])
-            guard vals?.isRegularFile == true else { continue }
+        for src in candidates {
             guard fm.isReadableFile(atPath: src.path) else {
                 unreadable.append(src.lastPathComponent)
                 continue
@@ -526,12 +732,15 @@ enum Rance10Bridge {
             }
             copied += 1
         }
+        if copied > 0 {
+            savedata_set_skip_global_flush_on_exit(true)
+        }
         if !unreadable.isEmpty {
             let preview = unreadable.prefix(8).joined(separator: "、") + (unreadable.count > 8 ? " 等" : "")
             throw NSError(
                 domain: "Rance10SaveEditor",
                 code: 5,
-                userInfo: [NSLocalizedDescriptionKey: "已导入 \(copied) 个可读文件，另有 \(unreadable.count) 个文件无读取权限（\(preview)）。\n可在终端执行：\nsudo chown -R \"$(id -un):staff\" \"\(folder.path)\" && chmod -R u+r \"\(folder.path)\""]
+                userInfo: [NSLocalizedDescriptionKey: "已导入 \(copied) 个可读文件，另有 \(unreadable.count) 个文件无读取权限（\(preview)）。\n可在终端执行：\nsudo chown -R \"$(id -un):staff\" \"\(scanFolder.path)\" && chmod -R u+r \"\(scanFolder.path)\""]
             )
         }
         return copied
@@ -540,31 +749,33 @@ enum Rance10Bridge {
     static let globalUnlockFileNames: [String] = [
         "GlobalSave.asd",
         "Collection.asd",
+        "CommonSystemData.sav",
         "AFCGMode.asd",
         "AFBGMMode.asd",
         "AFCommon.asd",
         "AFInfo.asd",
         "After.asd",
+        "GameEnquete.asd",
     ]
 
-    static func applyFullUnlockSaves(includeProgressSlots: Bool = false) throws {
+    static let excludedConfigFileNames: Set<String> = [
+        "gameconfig.asd",
+        "afconfig.asd",
+        "3dconfig.vsf",
+        "windowsetting.sav",
+        "windowsetting.json",
+        "volume.sav",
+        "mousecursorsetting.sav",
+        "showdpsetting.sav",
+        "msgskip.msk",
+    ]
+
+    static func applyFullUnlockSaves(includeProgressSlots: Bool = false, gameDirectory: URL? = nil) throws {
         guard let zipPath = Bundle.main.path(forResource: "full_unlock_saves", ofType: "zip") else {
             throw NSError(domain: "Rance10SaveEditor", code: 3, userInfo: [NSLocalizedDescriptionKey: "未在应用资源包中找到 full_unlock_saves.zip"])
         }
         Rance10Paths.ensureDirectories()
-        _ = createSaveBackup(reason: includeProgressSlots ? "before_full_unlock_with_slots" : "before_full_unlock")
-
-        if includeProgressSlots {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-            proc.arguments = ["-o", "-q", zipPath, "-d", Rance10Paths.saveDir.path]
-            try proc.run()
-            proc.waitUntilExit()
-            if proc.terminationStatus != 0 {
-                throw NSError(domain: "Rance10SaveEditor", code: 4, userInfo: [NSLocalizedDescriptionKey: "解压全回想解锁存档失败"])
-            }
-            return
-        }
+        _ = try requireBackupIfSaveDataNonEmpty(reason: includeProgressSlots ? "before_full_unlock_with_slots" : "before_full_unlock")
 
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("rance10_unlock_\(UUID().uuidString)", isDirectory: true)
@@ -580,19 +791,68 @@ enum Rance10Bridge {
             throw NSError(domain: "Rance10SaveEditor", code: 4, userInfo: [NSLocalizedDescriptionKey: "解压全回想解锁存档失败"])
         }
 
+        let extracted = (try? fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: [.isRegularFileKey])) ?? []
+        var extractedByLower: [String: URL] = [:]
+        for u in extracted {
+            extractedByLower[u.lastPathComponent.lowercased()] = u
+        }
+
         var installed = 0
-        for name in globalUnlockFileNames {
-            let src = tempDir.appendingPathComponent(name)
-            guard fm.fileExists(atPath: src.path) else { continue }
-            let dst = Rance10Paths.saveDir.appendingPathComponent(name)
+        for canonical in globalUnlockFileNames {
+            guard let src = extractedByLower[canonical.lowercased()], fm.fileExists(atPath: src.path) else { continue }
+            let dst = Rance10Paths.saveDir.appendingPathComponent(canonical)
             if fm.fileExists(atPath: dst.path) {
                 try fm.removeItem(at: dst)
             }
-            try fm.copyItem(at: src, to: dst)
+            if !modifier_api_export_pc_save_file(src.path, dst.path) {
+                try fm.copyItem(at: src, to: dst)
+            }
             installed += 1
         }
+
+        if includeProgressSlots {
+            let root = gameDirectory ?? URL(fileURLWithPath: Rance10Paths.defaultGameRoot, isDirectory: true)
+            let patchSaveDir = root.appendingPathComponent("补丁/rance10全回想存档/SaveData", isDirectory: true)
+            if let patchEntries = try? fm.contentsOfDirectory(at: patchSaveDir, includingPropertiesForKeys: [.isRegularFileKey]) {
+                let allowedSlotExts: Set<String> = ["asd", "vsf", "sav", "rsm", "qnt"]
+                let globalLowerSet = Set(globalUnlockFileNames.map { $0.lowercased() })
+                var unreadableSlots: [String] = []
+                for src in patchEntries {
+                    let lowerName = src.lastPathComponent.lowercased()
+                    let ext = src.pathExtension.lowercased()
+                    guard allowedSlotExts.contains(ext),
+                          !excludedConfigFileNames.contains(lowerName),
+                          !globalLowerSet.contains(lowerName),
+                          ((try? src.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true) else {
+                        continue
+                    }
+                    guard fm.isReadableFile(atPath: src.path) else {
+                        unreadableSlots.append(src.lastPathComponent)
+                        continue
+                    }
+                    let dst = Rance10Paths.saveDir.appendingPathComponent(src.lastPathComponent)
+                    if fm.fileExists(atPath: dst.path) {
+                        try fm.removeItem(at: dst)
+                    }
+                    if !modifier_api_export_pc_save_file(src.path, dst.path) {
+                        try fm.copyItem(at: src, to: dst)
+                    }
+                    installed += 1
+                }
+                if !unreadableSlots.isEmpty {
+                    let preview = unreadableSlots.prefix(6).joined(separator: "、")
+                    throw NSError(
+                        domain: "Rance10SaveEditor",
+                        code: 8,
+                        userInfo: [NSLocalizedDescriptionKey: "全局解锁已导入，但补丁目录中有 \(unreadableSlots.count) 个预设存档槽无读取权限（\(preview)）。\n请执行：sudo chown -R \"$(id -un):staff\" \"\(patchSaveDir.path)\" && chmod -R u+r \"\(patchSaveDir.path)\""]
+                    )
+                }
+            }
+        }
+
         if installed == 0 {
             throw NSError(domain: "Rance10SaveEditor", code: 6, userInfo: [NSLocalizedDescriptionKey: "解锁包中未找到全局回想/图鉴存档文件"])
         }
+        savedata_set_skip_global_flush_on_exit(true)
     }
 }

@@ -27,6 +27,7 @@
 #ifdef _WIN32
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <strings.h>
 #include <unistd.h>
 #endif
@@ -109,6 +110,20 @@ static char *make_backup_path(const char *path)
 	return bak;
 }
 
+static bool is_sys_asd_global_save(const char *base)
+{
+	if (!base)
+		return false;
+	size_t len = strlen(base);
+	if (len <= 8)
+		return false;
+#ifdef _WIN32
+	return !_stricmp(base + len - 8, "_Sys.ASD");
+#else
+	return !strcasecmp(base + len - 8, "_Sys.ASD");
+#endif
+}
+
 static bool is_critical_global_save(const char *path)
 {
 	if (!path)
@@ -119,10 +134,24 @@ static bool is_critical_global_save(const char *path)
 	if (slash2 && (!base || slash2 > base))
 		base = slash2;
 	base = base ? base + 1 : path;
+	if (is_sys_asd_global_save(base))
+		return true;
 #ifdef _WIN32
-	return !_stricmp(base, "GlobalSave.asd") || !_stricmp(base, "GlobalSaveData.asd") || !_stricmp(base, "Collection.asd") || !_stricmp(base, "GameConfig.asd");
+	return !_stricmp(base, "GlobalSave.asd") ||
+	       !_stricmp(base, "GlobalSaveData.asd") ||
+	       !_stricmp(base, "Collection.asd") ||
+	       !_stricmp(base, "GameConfig.asd") ||
+	       !_stricmp(base, "SystemSaveData.asd") ||
+	       !_stricmp(base, "SystemData.asd") ||
+	       !_stricmp(base, "SystemSave.asd");
 #else
-	return !strcasecmp(base, "GlobalSave.asd") || !strcasecmp(base, "GlobalSaveData.asd") || !strcasecmp(base, "Collection.asd") || !strcasecmp(base, "GameConfig.asd");
+	return !strcasecmp(base, "GlobalSave.asd") ||
+	       !strcasecmp(base, "GlobalSaveData.asd") ||
+	       !strcasecmp(base, "Collection.asd") ||
+	       !strcasecmp(base, "GameConfig.asd") ||
+	       !strcasecmp(base, "SystemSaveData.asd") ||
+	       !strcasecmp(base, "SystemData.asd") ||
+	       !strcasecmp(base, "SystemSave.asd");
 #endif
 }
 
@@ -143,7 +172,7 @@ static bool is_game_config_save(const char *path)
 #endif
 }
 
-#define MAX_TRACKED_GLOBAL_SAVES 8
+#define MAX_TRACKED_GLOBAL_SAVES 16
 struct tracked_global_save {
 	char *keyname;
 	char *filename;
@@ -152,6 +181,7 @@ struct tracked_global_save {
 static struct tracked_global_save tracked_global_saves[MAX_TRACKED_GLOBAL_SAVES];
 static int nr_tracked_global_saves = 0;
 static bool flushing_background_saves = false;
+static bool skip_global_flush_on_exit = false;
 
 static const char *save_basename(const char *path)
 {
@@ -170,22 +200,35 @@ static bool is_background_flush_save(const char *path)
 	const char *base = save_basename(path);
 	if (!base[0])
 		return false;
+	size_t len = strlen(base);
 #ifdef _WIN32
+	if (len > 8 && !_stricmp(base + len - 8, "_Sys.ASD"))
+		return true;
 	return !_stricmp(base, "GlobalSave.asd") ||
+	       !_stricmp(base, "GlobalSaveData.asd") ||
 	       !_stricmp(base, "Collection.asd") ||
 	       !_stricmp(base, "GameConfig.asd") ||
 	       !_stricmp(base, "GameEnquete.asd") ||
 	       !_stricmp(base, "AFCommon.asd") ||
 	       !_stricmp(base, "AFConfig.asd") ||
-	       !_stricmp(base, "AFInfo.asd");
+	       !_stricmp(base, "AFInfo.asd") ||
+	       !_stricmp(base, "SystemSaveData.asd") ||
+	       !_stricmp(base, "SystemData.asd") ||
+	       !_stricmp(base, "SystemSave.asd");
 #else
+	if (len > 8 && !strcasecmp(base + len - 8, "_Sys.ASD"))
+		return true;
 	return !strcasecmp(base, "GlobalSave.asd") ||
+	       !strcasecmp(base, "GlobalSaveData.asd") ||
 	       !strcasecmp(base, "Collection.asd") ||
 	       !strcasecmp(base, "GameConfig.asd") ||
 	       !strcasecmp(base, "GameEnquete.asd") ||
 	       !strcasecmp(base, "AFCommon.asd") ||
 	       !strcasecmp(base, "AFConfig.asd") ||
-	       !strcasecmp(base, "AFInfo.asd");
+	       !strcasecmp(base, "AFInfo.asd") ||
+	       !strcasecmp(base, "SystemSaveData.asd") ||
+	       !strcasecmp(base, "SystemData.asd") ||
+	       !strcasecmp(base, "SystemSave.asd");
 #endif
 }
 
@@ -240,6 +283,7 @@ void savedata_reset(void)
 		tracked_global_saves[i].group_name = NULL;
 	}
 	nr_tracked_global_saves = 0;
+	skip_global_flush_on_exit = false;
 }
 
 FILE *atomic_save_open(const char *path, const char *mode, char **tmp_path_out)
@@ -309,12 +353,13 @@ static int commit_switch_save(const char *tmp_path, const char *path)
 
 bool atomic_save_commit(FILE *fp, const char *path, char *tmp_path, bool keep_backup)
 {
+	bool volatile_mem = savedir_is_memory_save_path(path);
 	bool ok = !ferror(fp) && fflush(fp) == 0;
 #ifdef _WIN32
-	if (ok && _commit(_fileno(fp)) != 0)
+	if (ok && !volatile_mem && _commit(_fileno(fp)) != 0)
 		ok = false;
 #else
-	if (ok && fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS)
+	if (ok && !volatile_mem && fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS)
 		ok = false;
 #endif
 	if (fclose(fp) != 0)
@@ -326,7 +371,7 @@ bool atomic_save_commit(FILE *fp, const char *path, char *tmp_path, bool keep_ba
 		return false;
 	}
 
-	if (keep_backup && file_exists(path) && file_size(path) > 16) {
+	if (!volatile_mem && keep_backup && file_exists(path) && file_size(path) > 16) {
 		char *bak = make_backup_path(path);
 		file_copy(path, bak);
 		free(bak);
@@ -350,6 +395,21 @@ bool atomic_save_commit(FILE *fp, const char *path, char *tmp_path, bool keep_ba
 		free(tmp_path);
 		return false;
 	}
+#if !defined(_WIN32) && !defined(__SWITCH__)
+	if (!volatile_mem) {
+		char *p_copy = xstrdup(path);
+		char *parent = path_dirname(p_copy);
+		if (parent && parent[0]) {
+			int dfd = open(parent, O_RDONLY);
+			if (dfd >= 0) {
+				(void)fsync(dfd);
+				close(dfd);
+			}
+		}
+		free(p_copy);
+	}
+#endif
+	file_note_fs_mutation();
 	free(tmp_path);
 	return true;
 }
@@ -787,6 +847,32 @@ int save_text_gbk_bias(const char *s)
 {
 	if (!s || !s[0] || cjk_is_ascii_only(s))
 		return 0;
+	int gb2312_pairs = 0;
+	int gbk_low_trail = 0;
+	int sjis_jis1_kanji = 0;
+	int sjis_non_jis1 = 0;
+	for (const uint8_t *r = (const uint8_t *)s; *r;) {
+		if (*r < 0x80) {
+			r++;
+		} else if (r[0] >= 0xa1 && r[0] <= 0xf7 && r[1] >= 0xa1 && r[1] <= 0xfe) {
+			gb2312_pairs++;
+			r += 2;
+		} else if (r[0] >= 0xa1 && r[0] <= 0xfe && r[1] >= 0x40 && r[1] <= 0x7e) {
+			gbk_low_trail++;
+			r += 2;
+		} else if (r[1]) {
+			uint16_t code = ((uint16_t)r[0] << 8) | r[1];
+			if (code >= 0x889f && code <= 0x9872 && ((r[1] >= 0x40 && r[1] <= 0x7e) || (r[1] >= 0x80 && r[1] <= 0xfc)))
+				sjis_jis1_kanji++;
+			else
+				sjis_non_jis1++;
+			r += 2;
+		} else {
+			break;
+		}
+	}
+	bool gbk_plausible = gb2312_pairs > 0 && gbk_low_trail <= gb2312_pairs;
+
 	bool ok_s = false, ok_g = false;
 	char *us = sys4_has_mai_word_table() ? mai_cjk2utf_strict(s, &ok_s) : cjk2utf_strict(s, false, &ok_s);
 	char *ug = cjk2utf_strict(s, true, &ok_g);
@@ -798,10 +884,11 @@ int save_text_gbk_bias(const char *s)
 	if (!ok_s && ok_g) {
 		free(us);
 		free(ug);
-		return 100;
+		return gbk_plausible ? 100 : 0;
 	}
 
 	int bias = 0;
+	int halfwidth_kana = 0;
 	if (us) {
 		const uint8_t *p = (const uint8_t *)us;
 		while (*p) {
@@ -820,9 +907,11 @@ int save_text_gbk_bias(const char *s)
 			if ((cp >= 0x3000 && cp <= 0x30ff) || (cp >= 0xff01 && cp <= 0xff5e))
 				bias -= 12;
 			else if (cp >= 0xff61 && cp <= 0xff9f)
-				bias += 8;
+				halfwidth_kana++;
 		}
 	}
+	if (gbk_plausible && gb2312_pairs >= 2)
+		bias += halfwidth_kana * 6;
 	if (ug) {
 		const uint8_t *p = (const uint8_t *)ug;
 		while (*p) {
@@ -842,18 +931,12 @@ int save_text_gbk_bias(const char *s)
 				bias += 12;
 		}
 	}
-	for (const uint8_t *r = (const uint8_t *)s; *r;) {
-		if (*r < 0x80) {
-			r++;
-		} else if (r[0] >= 0xb0 && r[0] <= 0xf7 && r[1] >= 0xa1 && r[1] <= 0xfe) {
-			bias += 4;
-			r += 2;
-		} else if (r[1]) {
-			r += 2;
-		} else {
-			break;
-		}
-	}
+	if (gbk_plausible && (gb2312_pairs >= 2 || halfwidth_kana == 0))
+		bias += gb2312_pairs * 4;
+	if (!gbk_plausible && ok_s && sjis_jis1_kanji > 0 && sjis_non_jis1 == 0)
+		bias -= sjis_jis1_kanji * 6;
+	if (!gbk_plausible && bias > 0)
+		bias = 0;
 	free(us);
 	free(ug);
 	return bias;
@@ -969,15 +1052,20 @@ char *save_transcode_cstr_strict(const char *s, size_t len, bool src_is_gbk, boo
 	return res;
 }
 
-struct string *save_decode_vm_string(const char *s, size_t len, bool src_is_gbk)
+static struct string *save_decode_vm_string_to(const char *s, size_t len, bool src_is_gbk, bool dst_is_gbk)
 {
 	if (!s || len == 0)
 		return make_string("", 0);
 	size_t out_len = 0;
-	char *conv = save_transcode_cstr(s, len, src_is_gbk, sys4_text_is_gbk, &out_len);
+	char *conv = save_transcode_cstr(s, len, src_is_gbk, dst_is_gbk, &out_len);
 	struct string *str = make_string(conv, out_len);
 	free(conv);
 	return str;
+}
+
+struct string *save_decode_vm_string(const char *s, size_t len, bool src_is_gbk)
+{
+	return save_decode_vm_string_to(s, len, src_is_gbk, sys4_text_is_gbk);
 }
 
 static size_t utf8_to_canon_u32(const char *utf8, uint32_t *out, size_t max_len)
@@ -1124,7 +1212,8 @@ static int get_group_index(const char *name)
 	return -1;
 }
 
-static int32_t add_value_to_gsave(enum ain_data_type type, union vm_value val, struct gsave *save);
+static int32_t add_value_to_gsave(enum ain_data_type type, int struct_type, union vm_value val,
+		struct gsave *save, int32_t *struct_def_map);
 
 static bool nested_array(struct page *page)
 {
@@ -1152,6 +1241,18 @@ static enum ain_data_type page_array_leaf_type(struct page *page)
 	return t ? t->data : AIN_INT;
 }
 
+static int page_array_leaf_struct_type(struct page *page)
+{
+	if (!page)
+		return -1;
+	if (page->a_type != AIN_ARRAY)
+		return page->array.struct_type;
+	const struct ain_type *t = &page->array.element_type;
+	while (t && t->data == AIN_ARRAY)
+		t = t->array_type;
+	return t ? t->struc : -1;
+}
+
 static bool is_gsave_heap_type(enum ain_data_type type)
 {
 	switch (type) {
@@ -1165,24 +1266,45 @@ static bool is_gsave_heap_type(enum ain_data_type type)
 	}
 }
 
+static void measure_array_dimensions(struct page *page, int dim, int32_t *dims)
+{
+	if (!page || page->type != ARRAY_PAGE || page->nr_vars < 0)
+		return;
+	if (page->nr_vars > dims[dim])
+		dims[dim] = page->nr_vars;
+	if (dim <= 0)
+		return;
+	for (int i = 0; i < page->nr_vars; i++) {
+		if (!page_index_valid(page->values[i].i))
+			continue;
+		struct page *child = heap_get_page(page->values[i].i);
+		if (child && child->type == ARRAY_PAGE)
+			measure_array_dimensions(child, dim - 1, dims);
+	}
+}
+
 static struct gsave_flat_array *collect_flat_arrays(struct page *page, struct gsave_flat_array *fa,
 		struct gsave_flat_array *fa_end, int dim, const int32_t *dims,
-		enum ain_data_type leaf_type, struct gsave *save)
+		enum ain_data_type leaf_type, int leaf_struct_type, struct gsave *save,
+		int32_t *struct_def_map)
 {
 	if (dim > 0) {
 		int count = dims[dim];
 		for (int i = 0; i < count; i++) {
-			struct page *child = (page && page->type == ARRAY_PAGE && i < page->nr_vars)
-				? heap_get_page(page->values[i].i) : NULL;
-			fa = collect_flat_arrays(child, fa, fa_end, dim - 1, dims, leaf_type, save);
+			struct page *child = NULL;
+			if (page && page->type == ARRAY_PAGE && i < page->nr_vars && page_index_valid(page->values[i].i))
+				child = heap_get_page(page->values[i].i);
+			fa = collect_flat_arrays(child, fa, fa_end, dim - 1, dims, leaf_type,
+					leaf_struct_type, save, struct_def_map);
 		}
 		return fa;
 	}
 	if (fa >= fa_end)
 		return fa;
 	int count = dims[0];
+	int elem_struct_type = leaf_struct_type;
 	enum ain_data_type type = (page && page->type == ARRAY_PAGE && page->nr_vars > 0)
-		? variable_type(page, 0, NULL, NULL) : leaf_type;
+		? variable_type(page, 0, &elem_struct_type, NULL) : leaf_type;
 	fa->nr_values = count;
 	fa->type = type;
 	fa->values = xcalloc(count, sizeof(struct gsave_array_value));
@@ -1190,24 +1312,51 @@ static struct gsave_flat_array *collect_flat_arrays(struct page *page, struct gs
 		bool has_elem = (page && page->type == ARRAY_PAGE && i < page->nr_vars);
 		union vm_value elem = has_elem ? page->values[i] : (union vm_value){ .i = is_gsave_heap_type(type) ? -1 : 0 };
 		fa->values[i].type = type;
-		fa->values[i].value = add_value_to_gsave(type, elem, save);
+		fa->values[i].value = add_value_to_gsave(type, elem_struct_type, elem, save, struct_def_map);
 	}
 	return fa + 1;
 }
 
-static int32_t add_empty_struct_to_gsave(struct gsave *save)
+static int32_t gsave_resolve_struct_def(struct gsave *save, int struct_type, struct ain_struct *st,
+		const char *sname, int32_t *struct_def_map)
 {
-	int32_t sidx = 0;
-	if (save->version >= 7) {
-		sidx = gsave_get_struct_def(save, "");
-		if (sidx < 0) {
+	if (struct_def_map && st && struct_type >= 0 && struct_type < ain->nr_structures) {
+		int32_t cached = struct_def_map[struct_type];
+		if (cached >= 0)
+			return cached;
+		int32_t sidx = gsave_get_struct_def(save, sname);
+		if (sidx < 0)
+			sidx = gsave_add_struct_def(save, st);
+		struct_def_map[struct_type] = sidx;
+		return sidx;
+	}
+	int32_t sidx = gsave_get_struct_def(save, sname);
+	if (sidx < 0) {
+		if (st) {
+			sidx = gsave_add_struct_def(save, st);
+		} else {
 			struct ain_struct dummy = { .name = "" };
 			sidx = gsave_add_struct_def(save, &dummy);
 		}
 	}
+	return sidx;
+}
+
+static int32_t add_empty_struct_to_gsave(struct gsave *save, int struct_type, int32_t *struct_def_map)
+{
+	const char *sname = "";
+	struct ain_struct *st = NULL;
+	if (ain && struct_type >= 0 && struct_type < ain->nr_structures && ain->structures[struct_type].name) {
+		st = &ain->structures[struct_type];
+		sname = st->name;
+	}
+	int32_t sidx = 0;
+	if (save->version >= 7) {
+		sidx = gsave_resolve_struct_def(save, struct_type, st, sname, struct_def_map);
+	}
 	struct gsave_record rec = {
 		.type = GSAVE_RECORD_STRUCT,
-		.struct_name = xstrdup(""),
+		.struct_name = save->version >= 7 ? NULL : xstrdup(sname),
 		.struct_index = sidx,
 		.nr_indices = 0,
 		.indices = NULL,
@@ -1215,7 +1364,8 @@ static int32_t add_empty_struct_to_gsave(struct gsave *save)
 	return gsave_add_record(save, &rec);
 }
 
-static int32_t add_value_to_gsave(enum ain_data_type type, union vm_value val, struct gsave *save)
+static int32_t add_value_to_gsave(enum ain_data_type type, int struct_type, union vm_value val,
+		struct gsave *save, int32_t *struct_def_map)
 {
 	switch (type) {
 	case AIN_VOID:
@@ -1234,29 +1384,28 @@ static int32_t add_value_to_gsave(enum ain_data_type type, union vm_value val, s
 		return gsave_add_string(save, string_index_valid(val.i) ? heap[val.i].s : &EMPTY_STRING);
 	case AIN_STRUCT:
 		{
-			struct page *page = heap_get_page(val.i);
+			struct page *page = page_index_valid(val.i) ? heap_get_page(val.i) : NULL;
 			if (!page || page->type != STRUCT_PAGE || page->index < 0 || page->index >= ain->nr_structures)
-				return add_empty_struct_to_gsave(save);
+				return add_empty_struct_to_gsave(save, struct_type, struct_def_map);
 			struct ain_struct *st = &ain->structures[page->index];
 			int nr_members = st->nr_members;
+			bool need_names = (save->version <= 5);
 			struct gsave_record rec = {
 				.type = GSAVE_RECORD_STRUCT,
-				.struct_name = xstrdup(st->name),
+				.struct_name = need_names ? xstrdup(st->name) : NULL,
 				.nr_indices = nr_members,
 				.indices = xcalloc(nr_members, sizeof(int32_t)),
 			};
 			if (save->version >= 7) {
-				rec.struct_index = gsave_get_struct_def(save, st->name);
-				if (rec.struct_index < 0)
-					rec.struct_index = gsave_add_struct_def(save, st);
+				rec.struct_index = gsave_resolve_struct_def(save, page->index, st, st->name, struct_def_map);
 			}
 			for (int i = 0; i < nr_members; i++) {
 				enum ain_data_type ftype = st->members[i].type.data;
 				const char *field_name = st->members[i].name2 ? st->members[i].name2 : st->members[i].name;
 				int32_t value = (field_name && field_name[0] && i < page->nr_vars)
-					? add_value_to_gsave(ftype, page->values[i], save) : 0;
+					? add_value_to_gsave(ftype, st->members[i].type.struc, page->values[i], save, struct_def_map) : 0;
 				struct gsave_keyval kv = {
-					.name = xstrdup(field_name ? field_name : ""),
+					.name = need_names ? xstrdup(field_name ? field_name : "") : NULL,
 					.type = ftype,
 					.value = value,
 				};
@@ -1267,7 +1416,7 @@ static int32_t add_value_to_gsave(enum ain_data_type type, union vm_value val, s
 	case AIN_ARRAY_TYPE:
 	case AIN_ARRAY:
 		{
-			struct page *page = heap_get_page(val.i);
+			struct page *page = page_index_valid(val.i) ? heap_get_page(val.i) : NULL;
 			if (!page || page->type != ARRAY_PAGE) {
 				struct gsave_array array = { .rank = -1 };
 				return gsave_add_array(save, &array);
@@ -1282,30 +1431,18 @@ static int32_t add_value_to_gsave(enum ain_data_type type, union vm_value val, s
 				.dimensions = xcalloc(rank, sizeof(int32_t)),
 				.nr_flat_arrays = 1
 			};
-			struct page *p = page;
-			for (int dim = rank - 1; dim >= 0; dim--) {
-				int count = (p && p->type == ARRAY_PAGE && p->nr_vars >= 0) ? p->nr_vars : 0;
-				array.dimensions[dim] = count;
-				if (dim) {
-					if (__builtin_mul_overflow(array.nr_flat_arrays, count, &array.nr_flat_arrays)) {
-						free(array.dimensions);
-						struct gsave_array empty_arr = { .rank = -1 };
-						return gsave_add_array(save, &empty_arr);
-					}
-					struct page *next_p = NULL;
-					if (p && p->type == ARRAY_PAGE) {
-						for (int j = 0; j < count; j++) {
-							next_p = heap_get_page(p->values[j].i);
-							if (next_p && next_p->type == ARRAY_PAGE)
-								break;
-						}
-					}
-					p = next_p;
+			measure_array_dimensions(page, rank - 1, array.dimensions);
+			for (int dim = rank - 1; dim > 0; dim--) {
+				if (__builtin_mul_overflow(array.nr_flat_arrays, array.dimensions[dim], &array.nr_flat_arrays)) {
+					free(array.dimensions);
+					struct gsave_array empty_arr = { .rank = -1 };
+					return gsave_add_array(save, &empty_arr);
 				}
 			}
 			array.flat_arrays = xcalloc(array.nr_flat_arrays, sizeof(struct gsave_flat_array));
 			collect_flat_arrays(page, array.flat_arrays, array.flat_arrays + array.nr_flat_arrays,
-				rank - 1, array.dimensions, page_array_leaf_type(page), save);
+				rank - 1, array.dimensions, page_array_leaf_type(page),
+				page_array_leaf_struct_type(page), save, struct_def_map);
 			return gsave_add_array(save, &array);
 		}
 	case AIN_REF_TYPE:
@@ -1347,10 +1484,58 @@ int save_globals(const char *keyname, const char *filename, const char *group_na
 		}
 	}
 
-	struct gsave *save = gsave_create(get_gsave_version(), keyname, ain->nr_globals, group_name);
+	char *path = savedir_path(filename);
+	int version = get_gsave_version();
+	int32_t preserved_nr_comments = 0;
+	struct string **preserved_comments = NULL;
+	if (version >= 7 && file_exists(path)) {
+		enum savefile_error prev_err;
+		struct gsave *prev = gsave_read(path, &prev_err);
+		if (prev) {
+			bool same_key = (keyname && prev->key)
+				? save_names_equal(keyname, prev->key)
+				: ((!keyname || !keyname[0]) && (!prev->key || !prev->key[0]));
+			const char *new_grp = group_name ? group_name : "";
+			const char *old_grp = prev->group ? prev->group : "";
+			bool same_group = save_names_equal(new_grp, old_grp);
+			if (same_key && same_group && prev->nr_comments > 0 && prev->comments) {
+				bool has_comment = false;
+				for (int32_t i = 0; i < prev->nr_comments; i++) {
+					if (prev->comments[i] && prev->comments[i]->size > 0) {
+						has_comment = true;
+						break;
+					}
+				}
+				if (has_comment) {
+					if (version < 8)
+						version = 8;
+					preserved_nr_comments = prev->nr_comments;
+					preserved_comments = xcalloc(preserved_nr_comments, sizeof(struct string *));
+					for (int32_t i = 0; i < preserved_nr_comments; i++) {
+						preserved_comments[i] = prev->comments[i]
+							? string_dup(prev->comments[i])
+							: string_ref(&EMPTY_STRING);
+					}
+				}
+			}
+			gsave_free(prev);
+		}
+	}
+
+	struct gsave *save = gsave_create(version, keyname, ain->nr_globals, group_name);
+	if (preserved_nr_comments > 0) {
+		save->nr_comments = preserved_nr_comments;
+		save->comments = preserved_comments;
+	}
 	gsave_add_globals_record(save, nr_vars);
 
 	if (nr_vars > 0) {
+		int32_t *struct_def_map = NULL;
+		if (save->version >= 7 && ain->nr_structures > 0) {
+			struct_def_map = xmalloc((size_t)ain->nr_structures * sizeof(int32_t));
+			for (int i = 0; i < ain->nr_structures; i++)
+				struct_def_map[i] = -1;
+		}
 		struct gsave_global *global = save->globals;
 		for (int i = 0; i < ain->nr_globals; i++) {
 			if (ain->globals[i].name2 && !ain->globals[i].name2[0])
@@ -1360,12 +1545,12 @@ int save_globals(const char *keyname, const char *filename, const char *group_na
 			const char *gname = (ain->globals[i].name2 && ain->globals[i].name2[0]) ? ain->globals[i].name2 : ain->globals[i].name;
 			global->name = xstrdup(gname);
 			global->type = ain->globals[i].type.data;
-			global->value = add_value_to_gsave(global->type, global_get(i), save);
+			global->value = add_value_to_gsave(global->type, ain->globals[i].type.struc, global_get(i), save, struct_def_map);
 			global++;
 		}
+		free(struct_def_map);
 	}
 
-	char *path = savedir_path(filename);
 	char *tmp_path = NULL;
 	FILE *fp = atomic_save_open(path, "wb", &tmp_path);
 	if (!fp) {
@@ -1497,6 +1682,8 @@ static union vm_value json_to_vm_value(enum ain_data_type type, enum ain_data_ty
 		if (page)
 			json_load_page(page, json, false);
 		return vm_int(slot);
+	case AIN_DELEGATE:
+		return variable_initval(AIN_DELEGATE);
 	case AIN_REF_TYPE:
 		return vm_int(-1);
 	default:
@@ -1648,17 +1835,182 @@ static bool gsave_struct_matches(const struct ain_struct *st, const char *struct
 	return true;
 }
 
-static union vm_value gsave_to_vm_value(struct gsave *save, enum ain_data_type type, int struct_type, int array_rank, int32_t value, bool src_is_gbk);
-static union vm_value gsave_to_vm_value_typed(struct gsave *save, const struct ain_type *type, int32_t value, bool src_is_gbk);
+static bool ain_has_function_name(const char *name)
+{
+	if (!ain || !name || !name[0])
+		return false;
+	for (int i = 0; i < ain->nr_functions; i++) {
+		const char *fn = ain->functions[i].name;
+		if (fn && fn[0] == name[0] && !strcmp(fn, name))
+			return true;
+	}
+	return false;
+}
+
+struct gsave_str_ctx {
+	bool src_is_gbk;
+	bool dst_is_gbk;
+	bool raw_lookup_keys;
+};
+
+static struct string *save_decode_raw_lookup_key(const char *s, size_t len,
+		bool default_src_is_gbk, bool dst_is_gbk)
+{
+	if (!s || len == 0)
+		return make_string("", 0);
+	if (cjk_is_ascii_only(s))
+		return make_string(s, len);
+
+	// 1. Exact native AIN function name (Recall / EventSkip keys): never rewrite.
+	if (ain_has_function_name(s))
+		return make_string(s, len);
+
+	// 2. Opposite-encoding candidate verified against AIN function table.
+	size_t cand_len = 0;
+	char *cand = save_transcode_cstr_strict(s, len, !dst_is_gbk, dst_is_gbk, &cand_len);
+	if (cand && ain_has_function_name(cand)) {
+		struct string *str = make_string(cand, cand_len);
+		free(cand);
+		return str;
+	}
+
+	// 3. Per-string encoding classification for non-function keys (e.g. CG keys
+	//    from .ex) so a mixed-encoding save never corrupts already-native keys
+	//    when opposite-encoding entries outnumber them.
+	int bias = save_text_gbk_bias(s);
+	bool convert = false;
+	if (cand) {
+		if (!dst_is_gbk) {
+			// Target CP932: convert only keys that clearly look GBK; keep
+			// native CP932 and unverified ambiguous bytes untouched.
+			convert = (bias > 0);
+		} else {
+			// Target GBK: convert keys that look CP932 (or neutral in a CP932 save);
+			// never corrupt keys that already look GBK.
+			convert = (bias < 0) || (bias == 0 && !default_src_is_gbk);
+		}
+	}
+	if (!convert) {
+		free(cand);
+		return make_string(s, len);
+	}
+	struct string *str = make_string(cand, cand_len);
+	free(cand);
+	return str;
+}
+
+static struct string *save_decode_gsave_string(const char *s, size_t len, const struct gsave_str_ctx *ctx)
+{
+	if (ctx->raw_lookup_keys)
+		return save_decode_raw_lookup_key(s, len, ctx->src_is_gbk, ctx->dst_is_gbk);
+	return save_decode_vm_string_to(s, len, ctx->src_is_gbk, ctx->dst_is_gbk);
+}
+
+static union vm_value gsave_to_vm_value(struct gsave *save, enum ain_data_type type, int struct_type, int array_rank, int32_t value, const struct gsave_str_ctx *ctx);
+static union vm_value gsave_to_vm_value_typed(struct gsave *save, const struct ain_type *type, int32_t value, const struct gsave_str_ctx *ctx);
+
+/*
+ * Native System 4.3 (gsave v9) encodes composite/wrapper globals and struct members
+ * with a companion sub_type (unwrapping AIN_OPTION/AIN_REF_OPTION and mapping
+ * AIN_WRAP<T> -> AIN_REF_T) plus a 2nd slot for AIN_OPTION's is_none discriminator.
+ * Interfaces, wraps, refs, and delegates are unserialized placeholders (NOOP on load).
+ */
+static bool gsave_v9_type_is_unserialized(enum ain_data_type t)
+{
+	switch (t) {
+	case AIN_VOID:
+	case AIN_DELEGATE:
+	case AIN_WRAP:
+	case AIN_IFACE:
+	case AIN_IFACE_WRAP:
+	case AIN_REF_OPTION:
+	case AIN_REF_TYPE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static enum ain_data_type gsave_v9_sub_type(const struct ain_type *type)
+{
+	while (type && (type->data == AIN_OPTION || type->data == AIN_REF_OPTION) && type->array_type)
+		type = type->array_type;
+	if (!type)
+		return AIN_VOID;
+	if (type->data == AIN_WRAP && type->array_type) {
+		switch (type->array_type->data) {
+		case AIN_INT:        return AIN_REF_INT;
+		case AIN_FLOAT:      return AIN_REF_FLOAT;
+		case AIN_STRING:     return AIN_REF_STRING;
+		case AIN_STRUCT:     return AIN_REF_STRUCT;
+		case AIN_BOOL:       return AIN_REF_BOOL;
+		case AIN_DELEGATE:   return AIN_REF_DELEGATE;
+		case AIN_ARRAY:      return AIN_REF_ARRAY;
+		case AIN_WRAP:       return AIN_WRAP;
+		case AIN_OPTION:     return AIN_REF_OPTION;
+		case AIN_ENUM:
+		case AIN_ENUM2:      return AIN_REF_ENUM;
+		case AIN_IFACE:
+		case AIN_IFACE_WRAP: return AIN_IFACE;
+		default:             return AIN_WRAP;
+		}
+	}
+	return type->data;
+}
+
+static bool gsave_v9_sub_type_matches(const struct ain_type *type, int32_t saved_sub_type)
+{
+	enum ain_data_type expected = gsave_v9_sub_type(type);
+	if (saved_sub_type == (int32_t)expected)
+		return true;
+	if ((expected == AIN_ENUM && saved_sub_type == AIN_ENUM2) ||
+	    (expected == AIN_ENUM2 && saved_sub_type == AIN_ENUM))
+		return true;
+	if (type && type->data == AIN_OPTION && type->array_type
+			&& type->array_type->data == AIN_WRAP && saved_sub_type == AIN_WRAP)
+		return true;
+	return false;
+}
+
+static bool gsave_load_option_slot(struct gsave *save, union vm_value *dst, int avail_slots,
+		const struct ain_type *type, int32_t saved_sub_type, int32_t value, int32_t is_none,
+		const struct gsave_str_ctx *ctx)
+{
+	if (!save || save->version < 9 || !dst || !type || type->data != AIN_OPTION || !type->array_type)
+		return false;
+	int w = ain_type_slot_width(type);
+	if (w < 2 || w > avail_slots)
+		return false;
+	if (!gsave_v9_sub_type_matches(type, saved_sub_type))
+		return false;
+	const struct ain_type *inner = type->array_type;
+	if (gsave_v9_type_is_unserialized(inner->data)) {
+		/* Unserialized inner ref/wrap/iface handle: leave runtime slots untouched. */
+		return true;
+	}
+	if (inner->data == AIN_OPTION || w != 2)
+		return false;
+
+	elem_value_fini(dst, type, false);
+	if (is_none != 0) {
+		dst[0].i = -1;
+		dst[1].i = 1;
+		return true;
+	}
+	dst[0] = gsave_to_vm_value_typed(save, inner, value, ctx);
+	dst[1].i = 0;
+	return true;
+}
 
 static struct gsave_flat_array *gsave_load_array(struct gsave *save, struct page *page,
-		struct gsave_flat_array *flat_array, struct gsave_flat_array *flat_end, bool src_is_gbk)
+		struct gsave_flat_array *flat_array, struct gsave_flat_array *flat_end,
+		const struct gsave_str_ctx *ctx)
 {
 	if (!page || page->type != ARRAY_PAGE)
 		VM_ERROR("Bad save file: invalid array page");
 	if (nested_array(page)) {
 		for (int i = 0; i < page->nr_vars; i++)
-			flat_array = gsave_load_array(save, heap_get_page(page->values[i].i), flat_array, flat_end, src_is_gbk);
+			flat_array = gsave_load_array(save, heap_get_page(page->values[i].i), flat_array, flat_end, ctx);
 		return flat_array;
 	}
 
@@ -1666,6 +2018,33 @@ static struct gsave_flat_array *gsave_load_array(struct gsave *save, struct page
 		VM_ERROR("Bad save file: truncated flat array table");
 	if (flat_array->nr_values < 0 || page->nr_vars != flat_array->nr_values)
 		VM_ERROR("Bad save file: unexpected number of array elements");
+	if (save->version >= 9 && page->a_type == AIN_ARRAY) {
+		const struct ain_type *et = &page->array.element_type;
+		if (et->data == AIN_IFACE || et->data == AIN_IFACE_WRAP
+				|| et->data == AIN_WRAP || et->data == AIN_REF_OPTION) {
+			if (flat_array->type != et->data && flat_array->type != gsave_v9_sub_type(et))
+				VM_ERROR("Bad save file: unexpected array element type");
+			return flat_array + 1;
+		}
+		if (et->data == AIN_OPTION) {
+			int stride = ain_type_slot_width(et);
+			if (!et->array_type || stride < 2 || (page->nr_vars % stride) != 0)
+				VM_ERROR("Bad save file: unsupported v9 option array");
+			if (flat_array->type != AIN_OPTION && !gsave_v9_sub_type_matches(et, flat_array->type))
+				VM_ERROR("Bad save file: unexpected array element type");
+			if (gsave_v9_type_is_unserialized(et->array_type->data))
+				return flat_array + 1;
+			if (stride != 2)
+				VM_ERROR("Bad save file: unsupported v9 option array");
+			int32_t sub = (int32_t)gsave_v9_sub_type(et);
+			for (int i = 0; i < page->nr_vars; i += 2) {
+				if (!gsave_load_option_slot(save, &page->values[i], 2, et, sub,
+						flat_array->values[i].value, flat_array->values[i + 1].value, ctx))
+					VM_ERROR("Bad save file: invalid v9 option array element");
+			}
+			return flat_array + 1;
+		}
+	}
 	for (int i = 0; i < page->nr_vars; i++) {
 		int struct_type, array_rank;
 		enum ain_data_type data_type = variable_type(page, i, &struct_type, &array_rank);
@@ -1673,15 +2052,15 @@ static struct gsave_flat_array *gsave_load_array(struct gsave *save, struct page
 		    !(data_type == AIN_REF_STRUCT && flat_array->values[i].type == AIN_STRUCT))
 			VM_ERROR("Bad save file: unexpected array element type");
 		const struct ain_type *type = variable_full_type(page, i);
-		union vm_value val = type ? gsave_to_vm_value_typed(save, type, flat_array->values[i].value, src_is_gbk)
-			: gsave_to_vm_value(save, data_type, struct_type, array_rank, flat_array->values[i].value, src_is_gbk);
+		union vm_value val = type ? gsave_to_vm_value_typed(save, type, flat_array->values[i].value, ctx)
+			: gsave_to_vm_value(save, data_type, struct_type, array_rank, flat_array->values[i].value, ctx);
 		variable_fini(page->values[i], data_type, false);
 		page->values[i] = val;
 	}
 	return flat_array + 1;
 }
 
-static union vm_value gsave_to_vm_value(struct gsave *save, enum ain_data_type type, int struct_type, int array_rank, int32_t value, bool src_is_gbk)
+static union vm_value gsave_to_vm_value(struct gsave *save, enum ain_data_type type, int struct_type, int array_rank, int32_t value, const struct gsave_str_ctx *ctx)
 {
 	switch (type) {
 	case AIN_VOID:
@@ -1698,7 +2077,7 @@ static union vm_value gsave_to_vm_value(struct gsave *save, enum ain_data_type t
 	case AIN_STRING:
 		{
 			int slot = heap_alloc_slot(VM_STRING);
-			if (value == GSAVE7_EMPTY_STRING) {
+			if (value == GSAVE7_EMPTY_STRING || (save->version >= 9 && value == -1)) {
 				heap[slot].s = string_ref(&EMPTY_STRING);
 			} else {
 				if (value < 0 || value >= save->nr_strings || !save->strings[value]) {
@@ -1708,14 +2087,16 @@ static union vm_value gsave_to_vm_value(struct gsave *save, enum ain_data_type t
 				if (!save->strings[value]->size) {
 					heap[slot].s = string_ref(&EMPTY_STRING);
 				} else {
-					heap[slot].s = save_decode_vm_string(save->strings[value]->text,
-						save->strings[value]->size, src_is_gbk);
+					heap[slot].s = save_decode_gsave_string(save->strings[value]->text,
+						save->strings[value]->size, ctx);
 				}
 			}
 			return vm_int(slot);
 		}
 	case AIN_STRUCT:
 		{
+			if (save->version >= 9 && value == -1)
+				return vm_int(-1);
 			if (value < 0 || value >= save->nr_records)
 				VM_ERROR("Bad save file: invalid record index %d", value);
 			if (struct_type < 0 || struct_type >= ain->nr_structures)
@@ -1758,7 +2139,22 @@ static union vm_value gsave_to_vm_value(struct gsave *save, enum ain_data_type t
 				enum ain_data_type data_type = variable_type(page, index, &m_struct_type, &m_array_rank);
 				if (data_type != field_type)
 					VM_ERROR("Bad save file: structure member type mismatch");
-				union vm_value val = gsave_to_vm_value_typed(save, &st->members[index].type, kv->value, src_is_gbk);
+				if (save->version >= 9 && data_type == AIN_OPTION) {
+					if (i + 1 >= rec->nr_indices
+							|| rec->indices[i + 1] < 0 || rec->indices[i + 1] >= save->nr_keyvals)
+						VM_ERROR("Bad save file: truncated v9 option struct member");
+					int32_t opt_none = save->keyvals[rec->indices[i + 1]].value;
+					int32_t field_sub = sd ? sd->fields[i].sub_type : 0;
+					if (!gsave_load_option_slot(save, &page->values[index], page->nr_vars - index,
+							&st->members[index].type, field_sub, kv->value, opt_none, ctx))
+						VM_ERROR("Bad save file: invalid v9 option struct member");
+					continue;
+				}
+				if (save->version >= 9 && (data_type == AIN_IFACE || data_type == AIN_IFACE_WRAP
+						|| data_type == AIN_WRAP || data_type == AIN_REF_OPTION)) {
+					continue;
+				}
+				union vm_value val = gsave_to_vm_value_typed(save, &st->members[index].type, kv->value, ctx);
 				variable_fini(page->values[index], data_type, false);
 				page->values[index] = val;
 			}
@@ -1766,6 +2162,11 @@ static union vm_value gsave_to_vm_value(struct gsave *save, enum ain_data_type t
 		}
 	case AIN_ARRAY_TYPE:
 		{
+			if (save->version >= 9 && value == -1) {
+				int slot = heap_alloc_slot(VM_PAGE);
+				heap[slot].page = NULL;
+				return vm_int(slot);
+			}
 			if (value < 0 || value >= save->nr_arrays)
 				VM_ERROR("Bad save file: invalid array index %d", value);
 			struct gsave_array *array = &save->arrays[value];
@@ -1790,7 +2191,7 @@ static union vm_value gsave_to_vm_value(struct gsave *save, enum ain_data_type t
 			free(dims);
 			struct gsave_flat_array *flat_end = array->flat_arrays
 				? array->flat_arrays + array->nr_flat_arrays : NULL;
-			gsave_load_array(save, page, array->flat_arrays, flat_end, src_is_gbk);
+			gsave_load_array(save, page, array->flat_arrays, flat_end, ctx);
 			return vm_int(slot);
 		}
 	case AIN_REF_TYPE:
@@ -1807,7 +2208,16 @@ static struct page *v12_saved_array_new(const struct ain_type *type, int rank, i
 		VM_ERROR("Bad save file: nested array type mismatch");
 	if (dimensions[rank - 1] < 0 || dimensions[rank - 1] > 16 * 1024 * 1024)
 		VM_ERROR("Bad save file: invalid array dimension %d", dimensions[rank - 1]);
-	struct page *page = v12_array_new(type->array_type, dimensions[rank - 1], false);
+	int count = dimensions[rank - 1];
+	if (rank == 1) {
+		int stride = ain_type_slot_width(type->array_type);
+		if (stride > 1) {
+			if (count % stride != 0)
+				VM_ERROR("Bad save file: unaligned multi-slot array dimension %d", count);
+			count /= stride;
+		}
+	}
+	struct page *page = v12_array_new(type->array_type, count, false);
 	if (rank > 1) {
 		for (int i = 0; i < page->nr_vars; i++) {
 			int slot = page->values[i].i;
@@ -1819,10 +2229,12 @@ static struct page *v12_saved_array_new(const struct ain_type *type, int rank, i
 	return page;
 }
 
-static union vm_value gsave_to_vm_value_typed(struct gsave *save, const struct ain_type *type, int32_t value, bool src_is_gbk)
+static union vm_value gsave_to_vm_value_typed(struct gsave *save, const struct ain_type *type, int32_t value, const struct gsave_str_ctx *ctx)
 {
 	if (type->data != AIN_ARRAY)
-		return gsave_to_vm_value(save, type->data, type->struc, type->rank, value, src_is_gbk);
+		return gsave_to_vm_value(save, type->data, type->struc, type->rank, value, ctx);
+	if (save->version >= 9 && value == -1)
+		return variable_initval_typed(type);
 	if (value < 0 || value >= save->nr_arrays)
 		VM_ERROR("Bad save file: invalid generic array index %d", value);
 	struct gsave_array *array = &save->arrays[value];
@@ -1830,7 +2242,7 @@ static union vm_value gsave_to_vm_value_typed(struct gsave *save, const struct a
 	struct page *page = v12_saved_array_new(type, array->rank, array->dimensions);
 	struct gsave_flat_array *flat_end = array->flat_arrays
 		? array->flat_arrays + array->nr_flat_arrays : NULL;
-	gsave_load_array(save, page, array->flat_arrays, flat_end, src_is_gbk);
+	gsave_load_array(save, page, array->flat_arrays, flat_end, ctx);
 	return vm_int(heap_alloc_page(page));
 }
 
@@ -1951,16 +2363,70 @@ static int *resolve_gsave_globals(struct gsave *save, const char *group_name)
 	return resolved;
 }
 
-static bool gsave_uses_raw_lookup_keys(const char *keyname, const char *group_name)
+static bool gsave_is_raw_lookup_extra_group(const char *keyname, const char *group_name)
 {
-	// These GBK releases keep CP932 identifiers in their progress arrays.
-	return sys4_text_is_gbk
-		&& ((game_maman && !strcmp(keyname, "MAMAN_EXTRA") && !strcmp(group_name, "MAMAN_EXTRA_DATA"))
-			|| (game_haharanman && !strcmp(keyname, "MIBOUJIN_EXTRA") && !strcmp(group_name, "MIBOUJIN_EXTRA_DATA")));
+	if (!keyname || !group_name)
+		return false;
+	if (game_maman && !strcmp(keyname, "MAMAN_EXTRA") && !strcmp(group_name, "MAMAN_EXTRA_DATA"))
+		return true;
+	if (game_haharanman
+			&& ((!strcmp(keyname, "MIBOUJIN_EXTRA") && !strcmp(group_name, "MIBOUJIN_EXTRA_DATA"))
+				|| (!strcmp(keyname, "MIBOUJIN_USER") && !strcmp(group_name, "MIBOUJIN_USER_DATA"))))
+		return true;
+	if (game_escalayer_reboot
+			&& ((!strcmp(keyname, "ESCA_OMAKE") && !strcmp(group_name, "ESCA_OMAKE_DATA"))
+				|| (!strcmp(keyname, "ESCA_USER") && !strcmp(group_name, "ESCA_USER_DATA"))))
+		return true;
+	if (game_pascha3
+			&& ((!strcmp(keyname, "PC3_OMAKE") && !strcmp(group_name, "PC3_OMAKE_DATA"))
+				|| (!strcmp(keyname, "PC3_USER") && !strcmp(group_name, "PC3_USER_DATA"))))
+		return true;
+	if (game_night_remaster
+			&& !strcmp(keyname, "seEfa0ea?d8sdvaAekfe")
+			&& !strcmp(group_name, "SaveGroup_MemModeInfo"))
+		return true;
+	if (game_rance01
+			&& save_names_equal(keyname, "\x89\xbc\x83\x4c\x81\x5b\x96\xbc")
+			&& save_names_equal(group_name, "\x8b\xa4\x97\x4c\x83\x66\x81\x5b\x83\x5e"))
+		return true;
+	if (game_haruka
+			&& save_names_equal(keyname, "\x92\xb4\x8d\x56\x91\x4d\x94\x45\x83\x5a\x81\x5b\x83\x75\x83\x4c\x81\x5b")
+			&& !strcmp(group_name, "SomeFlag"))
+		return true;
+	return false;
+}
+
+static bool gsave_target_is_gbk(const char *keyname, const char *group_name)
+{
+	if (!sys4_text_is_gbk)
+		return false;
+	if (!gsave_is_raw_lookup_extra_group(keyname, group_name))
+		return true;
+	if (sys4_source_is_utf8)
+		return true;
+	// Partial CN releases of Heartful Maman / Haha Ranman keep CP932 lookup keys
+	// in .ain/.ex identifiers, while fully-GBK builds transcode identifiers too.
+	int bias = 0;
+	int sampled = 0;
+	for (int i = 0; ain && i < ain->nr_global_groups && sampled < 16; i++) {
+		const char *g = ain->global_group_names[i];
+		if (g && !cjk_is_ascii_only(g)) {
+			bias += save_text_gbk_bias(g);
+			sampled++;
+		}
+	}
+	for (int i = 0; ain && i < ain->nr_functions && sampled < 64; i++) {
+		const char *fn = ain->functions[i].name;
+		if (fn && !cjk_is_ascii_only(fn)) {
+			bias += save_text_gbk_bias(fn);
+			sampled++;
+		}
+	}
+	return bias > 15;
 }
 
 static bool gsave_detect_is_gbk(const struct gsave *save, const int *resolved,
-		const char *keyname, const char *group_name)
+		const char *keyname, const char *group_name, bool default_is_gbk)
 {
 	int native_votes = 0;
 	int opp_votes = 0;
@@ -1989,19 +2455,23 @@ static bool gsave_detect_is_gbk(const struct gsave *save, const int *resolved,
 			opp_votes += 10;
 	}
 	if (opp_votes > native_votes)
-		return !sys4_text_is_gbk;
+		return !default_is_gbk;
 	if (native_votes > opp_votes)
-		return sys4_text_is_gbk;
+		return default_is_gbk;
 	int bias = 0;
-	for (int i = 0; i < save->nr_strings && i < 64; i++) {
-		if (save->strings[i] && save->strings[i]->size > 0)
+	int sampled = 0;
+	for (int i = 0; i < save->nr_strings && sampled < 64; i++) {
+		if (save->strings[i] && save->strings[i]->size > 0
+				&& !cjk_is_ascii_only(save->strings[i]->text)) {
 			bias += save_text_gbk_bias(save->strings[i]->text);
+			sampled++;
+		}
 	}
 	if (bias > 15)
 		return true;
 	if (bias < -15)
 		return false;
-	return sys4_text_is_gbk;
+	return default_is_gbk;
 }
 
 int load_globals_from_gsave(struct gsave *save, const char *keyname, const char *group_name, int *n)
@@ -2016,8 +2486,12 @@ int load_globals_from_gsave(struct gsave *save, const char *keyname, const char 
 		VM_ERROR("Attempted to load save data with wrong group name: '%s'", display_sjis0(group_name));
 
 	int *resolved = resolve_gsave_globals(save, group_name);
-	bool src_is_gbk = gsave_uses_raw_lookup_keys(keyname, group_name)
-		|| gsave_detect_is_gbk(save, resolved, keyname, group_name);
+	bool dst_is_gbk = gsave_target_is_gbk(keyname, group_name);
+	struct gsave_str_ctx str_ctx = {
+		.src_is_gbk = gsave_detect_is_gbk(save, resolved, keyname, group_name, dst_is_gbk),
+		.dst_is_gbk = dst_is_gbk,
+		.raw_lookup_keys = gsave_is_raw_lookup_extra_group(keyname, group_name),
+	};
 	int retval = 1;
 	for (int gi = 0; gi < save->nr_globals; gi++) {
 		struct gsave_global *g = &save->globals[gi];
@@ -2039,8 +2513,33 @@ int load_globals_from_gsave(struct gsave *save, const char *keyname, const char 
 				(*n)++;
 			continue;
 		}
+		if (type->data == AIN_OPTION) {
+			if (save->version < 9 || !heap[0].page || !gsave_load_option_slot(save,
+					&heap[0].page->values[global_index],
+					heap[0].page->nr_vars - global_index,
+					type, g->sub_type, g->value, g->value2, &str_ctx)) {
+				WARNING("%s: failed to load option global", display_sjis0(g->name));
+				retval = 0;
+				goto cleanup;
+			}
+			if (n)
+				(*n)++;
+			continue;
+		}
+		if (type->data == AIN_IFACE || type->data == AIN_IFACE_WRAP
+				|| type->data == AIN_WRAP || type->data == AIN_REF_OPTION) {
+			if (save->version < 9) {
+				WARNING("%s: unsupported composite global in gsave v%d", display_sjis0(g->name), save->version);
+				retval = 0;
+				goto cleanup;
+			}
+			/* Native System 4.3 gsave v9 does not serialize interfaces/wraps/ref-options (NOOP on load). */
+			if (n)
+				(*n)++;
+			continue;
+		}
 		bool call_dtors = false; // Destructors for old objects should not be called.
-		global_set(global_index, gsave_to_vm_value_typed(save, type, g->value, src_is_gbk), call_dtors);
+		global_set(global_index, gsave_to_vm_value_typed(save, type, g->value, &str_ctx), call_dtors);
 		if (n)
 			(*n)++;
 	}
@@ -2050,6 +2549,8 @@ cleanup:
 	return retval;
 }
 
+static char *make_comment_sidecar_path(const char *base);
+
 int load_globals(const char *keyname, const char *filename, const char *group_name, int *n)
 {
 	if (n)
@@ -2058,11 +2559,13 @@ int load_globals(const char *keyname, const char *filename, const char *group_na
 	int retval;
 
 	bool is_cfg = is_game_config_save(filename);
+	bool primary_valid = false;
 
 	// First, try reading as a gsave.
 	enum savefile_error error;
 	struct gsave *save = gsave_read(path, &error);
 	if (error == SAVEFILE_SUCCESS) {
+		primary_valid = true;
 		retval = load_globals_from_gsave(save, keyname, group_name, n);
 		gsave_free(save);
 		if (retval) {
@@ -2092,28 +2595,29 @@ int load_globals(const char *keyname, const char *filename, const char *group_na
 		WARNING("%s: %s", display_utf0(path), savefile_strerror(error));
 	}
 
-	// Fall back to .bak if a backup exists (e.g. GlobalSave.asd.bak / Collection.asd.bak).
+	// Fall back to .bak if the primary save failed to parse and a backup exists.
 	char *bak_path = make_backup_path(path);
 	bool had_any_file = file_exists(path) || file_exists(bak_path);
-	if (file_exists(bak_path)) {
+	if (!primary_valid && file_exists(bak_path)) {
 		enum savefile_error bak_err;
 		struct gsave *bak_save = gsave_read(bak_path, &bak_err);
 		if (bak_err == SAVEFILE_SUCCESS) {
-			WARNING("Recovered corrupted save %s from backup %s", display_utf0(path), display_utf0(bak_path));
-			file_copy(bak_path, path);
-			free(bak_path);
-			free(path);
 			retval = load_globals_from_gsave(bak_save, keyname, group_name, n);
 			gsave_free(bak_save);
 			if (retval) {
+				WARNING("Recovered corrupted save %s from backup %s",
+						display_utf0(path), display_utf0(bak_path));
+				file_copy(bak_path, path);
+				free(bak_path);
+				free(path);
 				track_global_save(keyname, filename, group_name);
 				if (is_cfg)
 					modifier_on_config_loaded();
 				modifier_on_globals_loaded();
-			} else if (is_cfg) {
-				modifier_on_config_loaded();
+				return retval;
 			}
-			return retval;
+			if (n)
+				*n = 0;
 		}
 	}
 	free(bak_path);
@@ -2133,6 +2637,10 @@ int delete_save_file(const char *filename)
 	if (file_exists(bak_path))
 		remove_utf8(bak_path);
 	free(bak_path);
+	char *comment_path = make_comment_sidecar_path(path);
+	if (file_exists(comment_path))
+		remove_utf8(comment_path);
+	free(comment_path);
 	if (!file_exists(path)) {
 		free(path);
 		return 0;
@@ -2146,18 +2654,34 @@ int delete_save_file(const char *filename)
 	return 1;
 }
 
+static void (*background_flush_hook)(void) = NULL;
+
+void savedata_set_background_flush_hook(void (*hook)(void))
+{
+	background_flush_hook = hook;
+}
+
+void savedata_set_skip_global_flush_on_exit(bool skip)
+{
+	skip_global_flush_on_exit = skip;
+}
+
 void savedata_flush_on_background(void)
 {
-	if (flushing_background_saves || !ain || !heap || heap_size <= 0)
+	if (flushing_background_saves || skip_global_flush_on_exit)
 		return;
 	flushing_background_saves = true;
-	for (int i = 0; i < nr_tracked_global_saves; i++) {
-		const struct tracked_global_save *entry = &tracked_global_saves[i];
-		if (!entry->keyname || !entry->filename || !entry->group_name)
-			continue;
-		if (get_group_index(entry->group_name) < 0)
-			continue;
-		save_globals(entry->keyname, entry->filename, entry->group_name, NULL);
+	if (background_flush_hook)
+		background_flush_hook();
+	if (ain && heap && heap_size > 0) {
+		for (int i = 0; i < nr_tracked_global_saves; i++) {
+			const struct tracked_global_save *entry = &tracked_global_saves[i];
+			if (!entry->keyname || !entry->filename || !entry->group_name)
+				continue;
+			if (get_group_index(entry->group_name) < 0)
+				continue;
+			save_globals(entry->keyname, entry->filename, entry->group_name, NULL);
+		}
 	}
 	flushing_background_saves = false;
 }
@@ -2512,7 +3036,8 @@ static void x4ss_write_value(struct x4ss_save_ctx *ctx, struct x4ss_buf *b, cons
 	case AIN_REF_DELEGATE:
 		x4ss_put_u8(b, X4SS_VAL_NONE);
 		break;
-	case AIN_STRING: {
+	case AIN_STRING:
+	case AIN_REF_STRING: {
 		x4ss_put_u8(b, X4SS_VAL_STRING);
 		if (string_index_valid(vals[0].i)) {
 			struct string *s = heap_get_string(vals[0].i);
@@ -2674,6 +3199,19 @@ struct x4ss_load_ctx {
 	bool *is_root;
 };
 
+static void x4ss_skip_tagged_value_depth(struct x4ss_reader *r, uint8_t tag, int depth)
+{
+	switch (tag) {
+	case X4SS_VAL_NONE: break;
+	case X4SS_VAL_SCALAR: x4ss_get_i32(r); break;
+	case X4SS_VAL_STRING: { uint32_t l = x4ss_get_u32(r); x4ss_get_bytes(r, NULL, l); break; }
+	case X4SS_VAL_OBJ: x4ss_get_u32(r); break;
+	case X4SS_VAL_IFACE: case X4SS_VAL_PAGE_VAR: x4ss_get_u32(r); x4ss_get_i32(r); break;
+	case X4SS_VAL_OPTION: if (!x4ss_get_u8(r)) x4ss_skip_value_depth(r, depth + 1); break;
+	default: r->error = true; break;
+	}
+}
+
 static void x4ss_read_value_depth(struct x4ss_load_ctx *ctx, struct x4ss_reader *r,
 		union vm_value *dst, const struct ain_type *t, bool has_existing, int depth)
 {
@@ -2685,16 +3223,7 @@ static void x4ss_read_value_depth(struct x4ss_load_ctx *ctx, struct x4ss_reader 
 	if (r->error)
 		return;
 	if (!t || t->data == AIN_VOID || t->data == AIN_DELEGATE || t->data == AIN_REF_DELEGATE) {
-		/* Re-wind tag? No, consume remainder of tag payload cleanly */
-		switch (tag) {
-		case X4SS_VAL_NONE: break;
-		case X4SS_VAL_SCALAR: x4ss_get_i32(r); break;
-		case X4SS_VAL_STRING: { uint32_t l = x4ss_get_u32(r); x4ss_get_bytes(r, NULL, l); break; }
-		case X4SS_VAL_OBJ: x4ss_get_u32(r); break;
-		case X4SS_VAL_IFACE: case X4SS_VAL_PAGE_VAR: x4ss_get_u32(r); x4ss_get_i32(r); break;
-		case X4SS_VAL_OPTION: if (!x4ss_get_u8(r)) x4ss_skip_value_depth(r, depth + 1); break;
-		default: r->error = true; break;
-		}
+		x4ss_skip_tagged_value_depth(r, tag, depth);
 		return;
 	}
 
@@ -2708,7 +3237,8 @@ static void x4ss_read_value_depth(struct x4ss_load_ctx *ctx, struct x4ss_reader 
 	if (t->data == AIN_OPTION) {
 		int w = ain_type_slot_width(t);
 		if (tag != X4SS_VAL_OPTION) {
-			/* Fallback: default to none */
+			/* Consume mismatched payload so stream stays aligned, then default to none */
+			x4ss_skip_tagged_value_depth(r, tag, depth);
 			for (int k = 0; k < w - 1; k++)
 				dst[k].i = -1;
 			dst[w - 1].i = 1;
@@ -2795,9 +3325,23 @@ static void x4ss_read_value(struct x4ss_load_ctx *ctx, struct x4ss_reader *r,
 	x4ss_read_value_depth(ctx, r, dst, t, has_existing, 0);
 }
 
-static char *resolve_struct_save_path(const char *filename, bool save_folder)
+static char *resolve_struct_save_path(const char *filename, bool save_folder, bool for_write)
 {
-	return save_folder ? savedir_path(filename) : gamedir_path(filename);
+	if (save_folder)
+		return savedir_path(filename);
+#ifdef ALICEHUB_MACOS
+	if (for_write)
+		return savedir_path(filename);
+	char *sp = savedir_path(filename);
+	if (sp && file_exists(sp))
+		return sp;
+	free(sp);
+	char *gp = gamedir_path_icase(filename);
+	return gp ? gp : gamedir_path(filename);
+#else
+	(void)for_write;
+	return gamedir_path(filename);
+#endif
 }
 
 static const uint8_t GDSS_OUTER_MAGIC[4] = { 'G', 'D', 1, 1 };
@@ -2826,8 +3370,17 @@ struct gd_ss_obj {
 	const uint8_t *val_idxs_le;
 };
 
+struct gd_ss_flat_array {
+	uint32_t count;
+	int32_t elem_type;
+	const uint8_t *elems_le;
+};
+
 struct gd_ss_array {
 	int32_t rank;
+	int32_t dims[16];
+	uint32_t nr_flats;
+	struct gd_ss_flat_array *flats;
 	uint32_t count;
 	int32_t elem_type;
 	const uint8_t *elems_le;
@@ -2894,7 +3447,11 @@ static void gd_ss_free_parsed(struct gd_ss_parsed *p)
 	free(p->objs);
 	free(p->root_ids);
 	free(p->strings);
-	free(p->arrays);
+	if (p->arrays) {
+		for (uint32_t i = 0; i < p->nr_arrays; i++)
+			free(p->arrays[i].flats);
+		free(p->arrays);
+	}
 	if (p->struct_defs) {
 		for (uint32_t i = 0; i < p->nr_struct_defs; i++)
 			free(p->struct_defs[i].fields);
@@ -3004,7 +3561,10 @@ static bool gd_ss_parse(uint8_t *raw, uint32_t ulen, struct gd_ss_parsed *out)
 	}
 
 	/* C2: Root descriptor entries */
-	uint32_t root_cap = max(sec_cnt[2], 1u);
+	if (sec_cnt[2] > 16u * 1024u * 1024u)
+		goto fail;
+	uint32_t max_roots = (sec_off[3] - sec_off[2]) / 17u;
+	uint32_t root_cap = max(min(sec_cnt[2], max_roots), 1u);
 	out->root_ids = xcalloc(root_cap, sizeof(int32_t));
 	pos = sec_off[2];
 	for (uint32_t i = 0; i < sec_cnt[2] && pos < sec_off[3]; i++) {
@@ -3045,20 +3605,66 @@ static bool gd_ss_parse(uint8_t *raw, uint32_t ulen, struct gd_ss_parsed *out)
 			goto fail;
 		int32_t rank = gd_read_i32_le(raw + pos);
 		pos += 4;
-		if (rank != 1)
+		if (rank <= 0) {
+			if (pos + 4 > sec_off[5])
+				goto fail;
+			uint32_t nr_flat = gd_read_u32_le(raw + pos);
+			pos += 4;
+			if (nr_flat != 0)
+				goto fail;
+			out->arrays[i].rank = rank;
+			out->arrays[i].count = 0;
+			out->arrays[i].elem_type = 0;
+			out->arrays[i].elems_le = NULL;
+			continue;
+		}
+		if (rank > 16 || (uint32_t)rank > (sec_off[5] - pos) / 4)
 			goto fail;
-		if (pos + 16 > sec_off[5])
+		uint64_t expected_flat = 1;
+		for (int32_t d = 0; d < rank; d++) {
+			int32_t dim = gd_read_i32_le(raw + pos + (uint32_t)d * 4);
+			if (dim < 0)
+				goto fail;
+			out->arrays[i].dims[d] = dim;
+			if (d > 0) {
+				if (expected_flat > 16u * 1024u * 1024u)
+					goto fail;
+				expected_flat *= (uint64_t)dim;
+			}
+		}
+		pos += (uint32_t)rank * 4;
+		if (pos + 4 > sec_off[5])
 			goto fail;
-		uint32_t total = gd_read_u32_le(raw + pos + 8);
-		int32_t et = gd_read_i32_le(raw + pos + 12);
-		pos += 16;
-		if (total > (sec_off[5] - pos) / 4)
+		uint32_t nr_flat = gd_read_u32_le(raw + pos);
+		pos += 4;
+		if ((uint64_t)nr_flat != expected_flat)
 			goto fail;
 		out->arrays[i].rank = rank;
-		out->arrays[i].count = total;
-		out->arrays[i].elem_type = et;
-		out->arrays[i].elems_le = raw + pos;
-		pos += total * 4;
+		out->arrays[i].nr_flats = nr_flat;
+		out->arrays[i].flats = nr_flat > 1 ? xcalloc(nr_flat, sizeof(struct gd_ss_flat_array)) : NULL;
+		out->arrays[i].count = 0;
+		out->arrays[i].elem_type = 0;
+		out->arrays[i].elems_le = NULL;
+		for (uint32_t fi = 0; fi < nr_flat; fi++) {
+			if (pos + 8 > sec_off[5])
+				goto fail;
+			uint32_t total = gd_read_u32_le(raw + pos);
+			int32_t et = gd_read_i32_le(raw + pos + 4);
+			pos += 8;
+			if (total > (sec_off[5] - pos) / 4)
+				goto fail;
+			if (fi == 0) {
+				out->arrays[i].count = total;
+				out->arrays[i].elem_type = et;
+				out->arrays[i].elems_le = raw + pos;
+			}
+			if (out->arrays[i].flats) {
+				out->arrays[i].flats[fi].count = total;
+				out->arrays[i].flats[fi].elem_type = et;
+				out->arrays[i].flats[fi].elems_le = raw + pos;
+			}
+			pos += total * 4;
+		}
 	}
 
 	/* C5: Value table + struct schema definitions */
@@ -3197,6 +3803,59 @@ struct gd_ss_load_ctx {
 static void gd_ss_assign_value(struct gd_ss_load_ctx *ctx, union vm_value *dst,
 		const struct ain_type *t, int32_t raw_val, bool is_none, bool has_opt_none, bool has_existing);
 
+static int gd_ss_materialize_multidim(struct gd_ss_load_ctx *ctx, const struct gd_ss_array *arr,
+		int dim_level, uint32_t *flat_cursor, enum ain_data_type a_type, const struct ain_type *et)
+{
+	if (dim_level <= 0) {
+		uint32_t fi = (*flat_cursor)++;
+		uint32_t cnt = 0;
+		const uint8_t *elems = NULL;
+		if (arr->flats && fi < arr->nr_flats) {
+			cnt = arr->flats[fi].count;
+			elems = arr->flats[fi].elems_le;
+		} else if (fi == 0 && arr->nr_flats == 1) {
+			cnt = arr->count;
+			elems = arr->elems_le;
+		}
+		int w = ain_type_slot_width(et);
+		if (w <= 0 || cnt > 16u * 1024u * 1024u || cnt > (uint32_t)(INT_MAX / w)) {
+			int slot = heap_alloc_slot(VM_PAGE);
+			heap_set_page(slot, NULL);
+			return slot;
+		}
+		struct page *ap = alloc_page(ARRAY_PAGE, a_type, (int)cnt * w);
+		ap->array.rank = 1;
+		ap->array.struct_type = et->struc;
+		ap->array.element_type = *et;
+		for (uint32_t k = 0; k < cnt; k++)
+			variable_init_typed(&ap->values[k * w], et, false, false);
+		int slot = heap_alloc_page(ap);
+		for (uint32_t k = 0; k < cnt; k++) {
+			int32_t elem = gd_read_i32_le(elems + k * 4);
+			gd_ss_assign_value(ctx, &ap->values[k * w], et, elem, false, false, true);
+		}
+		return slot;
+	}
+
+	int32_t d = arr->dims[dim_level];
+	if (d < 0 || d > 16 * 1024 * 1024) {
+		int slot = heap_alloc_slot(VM_PAGE);
+		heap_set_page(slot, NULL);
+		return slot;
+	}
+	bool nested_v14 = (et->data == AIN_ARRAY && et->array_type != NULL);
+	const struct ain_type *child_et = nested_v14 ? et->array_type : et;
+	struct page *ap = alloc_page(ARRAY_PAGE, a_type, d);
+	ap->array.rank = nested_v14 ? 1 : (dim_level + 1);
+	ap->array.struct_type = et->struc;
+	ap->array.element_type = *et;
+	int slot = heap_alloc_page(ap);
+	for (int32_t k = 0; k < d; k++) {
+		ap->values[k].i = gd_ss_materialize_multidim(ctx, arr, dim_level - 1, flat_cursor, a_type, child_et);
+	}
+	return slot;
+}
+
 static int gd_ss_materialize_array(struct gd_ss_load_ctx *ctx, int32_t arr_idx,
 		enum ain_data_type a_type, const struct ain_type *et)
 {
@@ -3214,6 +3873,17 @@ static int gd_ss_materialize_array(struct gd_ss_load_ctx *ctx, int32_t arr_idx,
 		return ctx->arr_slots[arr_idx];
 	}
 
+	if (arr->rank > 1) {
+		uint32_t cursor = 0;
+		int slot = gd_ss_materialize_multidim(ctx, arr, arr->rank - 1, &cursor, a_type, et);
+		if (ctx->arr_slots[arr_idx] < 0) {
+			ctx->arr_slots[arr_idx] = slot;
+			ctx->arr_types[arr_idx] = *et;
+			heap_ref(slot);
+		}
+		return slot;
+	}
+
 	int w = ain_type_slot_width(et);
 	if (w <= 0 || arr->count > 16u * 1024u * 1024u || arr->count > (uint32_t)(INT_MAX / w)) {
 		int slot = heap_alloc_slot(VM_PAGE);
@@ -3221,7 +3891,7 @@ static int gd_ss_materialize_array(struct gd_ss_load_ctx *ctx, int32_t arr_idx,
 		return slot;
 	}
 	struct page *ap = alloc_page(ARRAY_PAGE, a_type, (int)arr->count * w);
-	ap->array.rank = arr->rank > 0 ? arr->rank : 1;
+	ap->array.rank = 1;
 	ap->array.struct_type = et->struc;
 	ap->array.element_type = *et;
 	for (uint32_t k = 0; k < arr->count; k++)
@@ -3259,7 +3929,7 @@ static bool gd_ss_iface_array_unserialized(const struct gd_ss_load_ctx *ctx,
 	if ((eff->data != AIN_ARRAY && eff->data != AIN_REF_ARRAY) || !gd_ss_is_iface_type(eff->array_type))
 		return false;
 	const struct gd_ss_array *arr = &ctx->p->arrays[raw_val];
-	if (arr->count == 0 || (arr->elem_type != AIN_IFACE && arr->elem_type != AIN_IFACE_WRAP))
+	if (arr->rank != 1 || arr->count == 0 || (arr->elem_type != AIN_IFACE && arr->elem_type != AIN_IFACE_WRAP))
 		return false;
 	if (!page_index_valid(dst[0].i) || !heap[dst[0].i].page
 			|| heap[dst[0].i].page->type != ARRAY_PAGE || heap[dst[0].i].page->nr_vars <= 0)
@@ -3301,13 +3971,16 @@ static void gd_ss_assign_value(struct gd_ss_load_ctx *ctx, union vm_value *dst,
 		return;
 	}
 
-	const struct ain_type *eff = (t->data == AIN_WRAP && t->array_type) ? t->array_type : t;
+	const struct ain_type *eff = t;
+	while (eff->data == AIN_WRAP && eff->array_type)
+		eff = eff->array_type;
 	switch (eff->data) {
 	case AIN_VOID:
 	case AIN_DELEGATE:
 	case AIN_REF_DELEGATE:
 		break;
-	case AIN_STRING: {
+	case AIN_STRING:
+	case AIN_REF_STRING: {
 		struct string *s;
 		if (raw_val == INT32_MAX || raw_val < 0 || (uint32_t)raw_val >= ctx->p->nr_strings)
 			s = string_ref(&EMPTY_STRING);
@@ -3445,11 +4118,6 @@ static bool deserialize_gd_structs(const char *path, const char *filename,
 				m = -1;
 			} else if (fn && fn[0]) {
 				m = struct_member_index(st, fn);
-			} else if ((int)fi < st->nr_members && sd->fields[fi].type1 != AIN_VOID) {
-				if ((!st->members[fi].name2 || !st->members[fi].name2[0])
-						&& st->members[fi].type.data == (enum ain_data_type)sd->fields[fi].type1) {
-					m = (int)fi;
-				}
 			}
 			schema_fmap[si][fi] = m;
 		}
@@ -3500,11 +4168,20 @@ static bool deserialize_gd_structs(const char *path, const char *filename,
 
 			bool is_none = false;
 			bool has_opt_none = false;
-			if (mt->data == AIN_OPTION && fi + 1 < nfields && sd->fields[fi + 1].type1 == AIN_VOID) {
-				uint32_t nv_idx = gd_read_u32_le(parsed.objs[id].val_idxs_le + (fi + 1) * 4);
-				if (nv_idx < parsed.nr_vals) {
-					is_none = (gd_read_i32_le(parsed.vals_le + nv_idx * 4) != 0);
-					has_opt_none = true;
+			if (mt->data == AIN_OPTION) {
+				uint32_t none_off = (mw > 1) ? (uint32_t)(mw - 1) : 1u;
+				if (fi + none_off < nfields && sd->fields[fi + none_off].type1 == AIN_VOID) {
+					uint32_t nv_idx = gd_read_u32_le(parsed.objs[id].val_idxs_le + (fi + none_off) * 4);
+					if (nv_idx < parsed.nr_vals) {
+						is_none = (gd_read_i32_le(parsed.vals_le + nv_idx * 4) != 0);
+						has_opt_none = true;
+					}
+				} else if (fi + 1 < nfields && sd->fields[fi + 1].type1 == AIN_VOID) {
+					uint32_t nv_idx = gd_read_u32_le(parsed.objs[id].val_idxs_le + (fi + 1) * 4);
+					if (nv_idx < parsed.nr_vals) {
+						is_none = (gd_read_i32_le(parsed.vals_le + nv_idx * 4) != 0);
+						has_opt_none = true;
+					}
 				}
 			}
 			gd_ss_assign_value(&ctx, &sp->values[m_idx], mt, raw_val, is_none, has_opt_none, true);
@@ -3682,8 +4359,17 @@ struct gd_ss_bobj {
 	uint32_t *val_idxs;
 };
 
+struct gd_ss_bflat {
+	uint32_t total;
+	int32_t elem_type;
+	int32_t *elems;
+};
+
 struct gd_ss_barray {
 	int32_t rank;
+	int32_t dims[16];
+	uint32_t nr_flats;
+	struct gd_ss_bflat *flats;
 	uint32_t total;
 	int32_t elem_type;
 	int32_t *elems;
@@ -3777,8 +4463,14 @@ static void gd_ss_builder_free(struct gd_ss_builder *b)
 		free(b->objs[i].val_idxs);
 	free(b->objs);
 	free(b->root_ids);
-	for (uint32_t i = 0; i < b->nr_arrays; i++)
+	for (uint32_t i = 0; i < b->nr_arrays; i++) {
 		free(b->arrays[i].elems);
+		if (b->arrays[i].flats) {
+			for (uint32_t fi = 0; fi < b->arrays[i].nr_flats; fi++)
+				free(b->arrays[i].flats[fi].elems);
+			free(b->arrays[i].flats);
+		}
+	}
 	free(b->arrays);
 	free(b->comment);
 	memset(b, 0, sizeof(*b));
@@ -3931,6 +4623,13 @@ static void gd_ss_builder_set_roots(struct gd_ss_builder *b, const int32_t *root
 	b->root_ids = xcalloc(max(nr_roots, 1u), sizeof(int32_t));
 	if (nr_roots > 0)
 		memcpy(b->root_ids, roots, nr_roots * sizeof(int32_t));
+
+	b->objs[0].struct_def = -1;
+	b->objs[0].nr_vals = nr_roots;
+	free(b->objs[0].val_idxs);
+	b->objs[0].val_idxs = xcalloc(max(nr_roots, 1u), sizeof(uint32_t));
+	for (uint32_t r = 0; r < nr_roots; r++)
+		b->objs[0].val_idxs[r] = r;
 }
 
 static void gd_ss_builder_set_comment(struct gd_ss_builder *b, const uint8_t *comment, uint32_t len, bool has_comment)
@@ -3991,13 +4690,30 @@ static bool gd_ss_builder_write_file(const struct gd_ss_builder *b, const char *
 	uint32_t c4_off = (uint32_t)raw.len;
 	for (uint32_t i = 0; i < b->nr_arrays; i++) {
 		const struct gd_ss_barray *a = &b->arrays[i];
-		x4ss_put_i32(&raw, a->rank > 0 ? a->rank : 1);
-		x4ss_put_u32(&raw, a->total);
-		x4ss_put_u32(&raw, 1u);
-		x4ss_put_u32(&raw, a->total);
-		x4ss_put_i32(&raw, a->elem_type);
-		for (uint32_t k = 0; k < a->total; k++)
-			x4ss_put_i32(&raw, a->elems[k]);
+		if (a->rank < 0) {
+			x4ss_put_i32(&raw, a->rank);
+			x4ss_put_u32(&raw, 0u);
+		} else if (a->rank > 1 && a->rank <= 16) {
+			x4ss_put_i32(&raw, a->rank);
+			for (int32_t d = 0; d < a->rank; d++)
+				x4ss_put_i32(&raw, a->dims[d]);
+			x4ss_put_u32(&raw, a->nr_flats);
+			for (uint32_t fi = 0; fi < a->nr_flats; fi++) {
+				const struct gd_ss_bflat *fl = &a->flats[fi];
+				x4ss_put_u32(&raw, fl->total);
+				x4ss_put_i32(&raw, fl->elem_type);
+				for (uint32_t k = 0; k < fl->total; k++)
+					x4ss_put_i32(&raw, fl->elems[k]);
+			}
+		} else {
+			x4ss_put_i32(&raw, 1);
+			x4ss_put_u32(&raw, a->total);
+			x4ss_put_u32(&raw, 1u);
+			x4ss_put_u32(&raw, a->total);
+			x4ss_put_i32(&raw, a->elem_type);
+			for (uint32_t k = 0; k < a->total; k++)
+				x4ss_put_i32(&raw, a->elems[k]);
+		}
 	}
 
 	uint32_t c5_off = (uint32_t)raw.len;
@@ -4029,7 +4745,7 @@ static bool gd_ss_builder_write_file(const struct gd_ss_builder *b, const char *
 
 	uint32_t sec_off[7] = { 64u, c1_off, c2_off, c3_off, c4_off, c5_off, c6_off };
 	uint32_t sec_cnt[7] = {
-		1u,
+		b->nr_roots,
 		b->nr_objs,
 		b->nr_roots + 1u,
 		b->nr_strings,
@@ -4072,23 +4788,42 @@ static bool gd_ss_builder_write_file(const struct gd_ss_builder *b, const char *
 	return atomic_save_commit(fp, path, tmp_path, keep_backup);
 }
 
-static int32_t gd_ss_normalize_type_code(const struct ain_type *t)
+static int32_t gd_ss_wrap_to_ref(int32_t inner)
+{
+	switch (inner) {
+	case AIN_INT:        return AIN_REF_INT;        /* 10 -> 18 */
+	case AIN_FLOAT:      return AIN_REF_FLOAT;      /* 11 -> 19 */
+	case AIN_STRING:     return AIN_REF_STRING;     /* 12 -> 20 */
+	case AIN_STRUCT:     return AIN_REF_STRUCT;     /* 13 -> 21 */
+	case AIN_BOOL:       return AIN_REF_BOOL;       /* 47 -> 51 */
+	case AIN_LONG_INT:   return AIN_REF_LONG_INT;   /* 55 -> 59 */
+	case AIN_DELEGATE:   return AIN_REF_DELEGATE;   /* 63 -> 67 */
+	case AIN_ARRAY:      return AIN_REF_ARRAY;      /* 79 -> 80 */
+	case AIN_WRAP:       return AIN_WRAP;           /* 82 -> 82 */
+	case AIN_OPTION:     return AIN_REF_OPTION;     /* 86 -> 87 */
+	case AIN_ENUM:       return AIN_REF_ENUM;       /* 92 -> 93 */
+	case AIN_IFACE_WRAP: return AIN_IFACE;          /* 100 -> 89 */
+	case AIN_FUNC_TYPE:  return AIN_REF_FUNC_TYPE;  /* 27 -> 31 */
+	default:             return inner;
+	}
+}
+
+static int32_t gd_ss_compute_type2(const struct ain_type *t)
+{
+	if (!t)
+		return AIN_VOID;
+	if (t->data == AIN_WRAP)
+		return t->array_type ? gd_ss_wrap_to_ref((int32_t)t->array_type->data) : AIN_WRAP;
+	if (t->data == AIN_OPTION)
+		return t->array_type ? gd_ss_compute_type2(t->array_type) : AIN_VOID;
+	return (int32_t)t->data;
+}
+
+static int32_t gd_ss_compute_array_elem_type(const struct ain_type *t)
 {
 	if (!t)
 		return AIN_INT;
-	const struct ain_type *eff = t;
-	while (eff->data == AIN_WRAP && eff->array_type)
-		eff = eff->array_type;
-	switch (eff->data) {
-	case AIN_IFACE_WRAP:
-		return AIN_IFACE;
-	case AIN_ENUM2:
-	case AIN_REF_ENUM:
-		return AIN_ENUM;
-	case AIN_REF_STRUCT:
-		return AIN_STRUCT;
-	case AIN_REF_FUNC_TYPE:
-		return AIN_FUNC_TYPE;
+	switch (t->data) {
 	case AIN_ARRAY_INT:
 	case AIN_ARRAY_FLOAT:
 	case AIN_ARRAY_STRING:
@@ -4097,7 +4832,6 @@ static int32_t gd_ss_normalize_type_code(const struct ain_type *t)
 	case AIN_ARRAY_BOOL:
 	case AIN_ARRAY_LONG_INT:
 	case AIN_ARRAY_DELEGATE:
-	case AIN_REF_ARRAY:
 	case AIN_REF_ARRAY_INT:
 	case AIN_REF_ARRAY_FLOAT:
 	case AIN_REF_ARRAY_STRING:
@@ -4108,8 +4842,29 @@ static int32_t gd_ss_normalize_type_code(const struct ain_type *t)
 	case AIN_REF_ARRAY_DELEGATE:
 		return AIN_ARRAY;
 	default:
-		return (int32_t)eff->data;
+		return gd_ss_compute_type2(t);
 	}
+}
+
+static bool gd_ss_type_is_struct_or_iface(int32_t type1, int32_t type2)
+{
+	int32_t eff = (type1 == AIN_WRAP || type1 == AIN_OPTION) ? type2 : type1;
+	switch (eff) {
+	case AIN_STRUCT:
+	case AIN_REF_STRUCT:
+	case AIN_IFACE:
+	case AIN_IFACE_WRAP:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static const char *gd_ss_member_save_name(const struct ain *a, const struct ain_variable *v)
+{
+	if (a && a->version >= 12 && v->name2 != NULL)
+		return v->name2;
+	return v->name ? v->name : "";
 }
 
 static bool gd_ss_vm_is_page_var(const struct ain_type *t)
@@ -4150,15 +4905,15 @@ struct gd_ss_vm_ctx {
 	bool unsupported;
 };
 
-static uint32_t gd_ss_vm_reg_struct(struct gd_ss_vm_ctx *ctx, int slot)
+static int32_t gd_ss_vm_reg_struct(struct gd_ss_vm_ctx *ctx, int slot)
 {
 	if (slot < 0 || !page_index_valid(slot))
-		return 0;
+		return -1;
 	struct page *p = heap[slot].page;
 	if (!p || p->type != STRUCT_PAGE)
-		return 0;
+		return -1;
 	if (ctx->slot_to_c1[slot] > 0)
-		return (uint32_t)ctx->slot_to_c1[slot];
+		return (int32_t)ctx->slot_to_c1[slot];
 	if (ctx->nr_c1 >= ctx->cap_c1) {
 		ctx->cap_c1 = ctx->cap_c1 ? ctx->cap_c1 * 2 : 128;
 		ctx->c1_to_slot = xrealloc(ctx->c1_to_slot, ctx->cap_c1 * sizeof(int));
@@ -4166,7 +4921,7 @@ static uint32_t gd_ss_vm_reg_struct(struct gd_ss_vm_ctx *ctx, int slot)
 	uint32_t id = ctx->nr_c1++;
 	ctx->slot_to_c1[slot] = (int)id;
 	ctx->c1_to_slot[id] = slot;
-	return id;
+	return (int32_t)id;
 }
 
 static int32_t gd_ss_vm_reg_array(struct gd_ss_vm_ctx *ctx, int slot)
@@ -4236,7 +4991,12 @@ static int32_t gd_ss_vm_emit_value(struct gd_ss_vm_ctx *ctx, struct gd_ss_builde
 	while (eff->data == AIN_WRAP && eff->array_type)
 		eff = eff->array_type;
 	switch (eff->data) {
+	case AIN_VOID:
+	case AIN_DELEGATE:
+	case AIN_REF_DELEGATE:
+		return 0;
 	case AIN_STRING:
+	case AIN_REF_STRING:
 		if (string_index_valid(vals[0].i)) {
 			struct string *s = heap_get_string(vals[0].i);
 			return gd_ss_builder_add_string(b, s->text, (size_t)s->size);
@@ -4247,7 +5007,7 @@ static int32_t gd_ss_vm_emit_value(struct gd_ss_vm_ctx *ctx, struct gd_ss_builde
 	case AIN_IFACE:
 	case AIN_IFACE_WRAP:
 		return (vals[0].i >= 0 && page_index_valid(vals[0].i) && ctx->slot_to_c1[vals[0].i] > 0)
-			? (int32_t)ctx->slot_to_c1[vals[0].i] : 0;
+			? (int32_t)ctx->slot_to_c1[vals[0].i] : -1;
 	case AIN_ARRAY:
 	case AIN_REF_ARRAY:
 	case AIN_ARRAY_TYPE:
@@ -4315,7 +5075,7 @@ static int serialize_gd_structs(const char *filename, struct page *struct_page_l
 
 	int32_t *root_ids = xcalloc((size_t)max(nr_roots, 1), sizeof(int32_t));
 	for (int i = 0; i < nr_roots; i++)
-		root_ids[i] = (int32_t)gd_ss_vm_reg_struct(&ctx, struct_page_list->values[i].i);
+		root_ids[i] = gd_ss_vm_reg_struct(&ctx, struct_page_list->values[i].i);
 
 	uint32_t next_c1 = 1;
 	uint32_t next_c4 = 1;
@@ -4325,15 +5085,21 @@ static int serialize_gd_structs(const char *filename, struct page *struct_page_l
 			struct ain_struct *st = &ain->structures[p->index];
 			for (int m = 0; m < st->nr_members && !ctx.unsupported; m++) {
 				const struct ain_type *mt = &st->members[m].type;
+				const char *mname = gd_ss_member_save_name(ain, &st->members[m]);
 				if (mt->data == AIN_VOID || mt->data == AIN_DELEGATE || mt->data == AIN_REF_DELEGATE)
 					continue;
-				if (st->members[m].name && !strcmp(st->members[m].name, "<vtable>"))
+				if (!mname[0] || !strcmp(mname, "<vtable>"))
 					continue;
-				gd_ss_vm_collect_value(&ctx, &p->values[m], mt);
+				if (m >= p->nr_vars)
+					continue;
 				if (mt->data == AIN_OPTION) {
 					int w = ain_type_slot_width(mt);
+					if (m + w <= p->nr_vars)
+						gd_ss_vm_collect_value(&ctx, &p->values[m], mt);
 					if (w > 1)
 						m += w - 1;
+				} else {
+					gd_ss_vm_collect_value(&ctx, &p->values[m], mt);
 				}
 			}
 		}
@@ -4342,8 +5108,8 @@ static int serialize_gd_structs(const char *filename, struct page *struct_page_l
 			struct ain_type et = p->a_type == AIN_ARRAY
 				? p->array.element_type
 				: (struct ain_type){ .data = array_type(p->a_type), .struc = p->array.struct_type };
-			int32_t ec = gd_ss_normalize_type_code(&et);
-			if (ec == AIN_IFACE)
+			int32_t ec = gd_ss_compute_array_elem_type(&et);
+			if (ec == AIN_IFACE || ec == AIN_IFACE_WRAP)
 				continue; /* PC writes -1 placeholders for AIN_IFACE arrays */
 			if (et.data == AIN_OPTION) {
 				ctx.unsupported = true;
@@ -4382,51 +5148,15 @@ static int serialize_gd_structs(const char *filename, struct page *struct_page_l
 		struct ain_struct *st = &ain->structures[p->index];
 
 		if (sno_to_schema[p->index] < 0) {
+			uint32_t nf = (uint32_t)st->nr_members;
 			struct gd_ss_bschema_field *fields = xcalloc((size_t)max(st->nr_members, 1), sizeof(*fields));
-			uint32_t nf = 0;
 			for (int m = 0; m < st->nr_members; m++) {
-				const char *mname = st->members[m].name ? st->members[m].name : "";
+				const char *mname = gd_ss_member_save_name(ain, &st->members[m]);
 				const struct ain_type *mt = &st->members[m].type;
-				if (!strcmp(mname, "<vtable>")) {
-					fields[nf].type1 = AIN_ARRAY;
-					fields[nf].type2 = AIN_ARRAY;
-					fields[nf].name = (char *)mname;
-					fields[nf].name_len = strlen(mname);
-					nf++;
-					continue;
-				}
-				if (mt->data == AIN_VOID || mt->data == AIN_REF_DELEGATE)
-					continue;
-				if (mt->data == AIN_DELEGATE) {
-					fields[nf].type1 = AIN_DELEGATE;
-					fields[nf].type2 = AIN_DELEGATE;
-					fields[nf].name = (char *)mname;
-					fields[nf].name_len = strlen(mname);
-					nf++;
-					continue;
-				}
-				if (mt->data == AIN_OPTION) {
-					fields[nf].type1 = AIN_OPTION;
-					fields[nf].type2 = gd_ss_normalize_type_code(mt->array_type);
-					fields[nf].name = (char *)mname;
-					fields[nf].name_len = strlen(mname);
-					nf++;
-					fields[nf].type1 = AIN_VOID;
-					fields[nf].type2 = AIN_VOID;
-					fields[nf].name = "";
-					fields[nf].name_len = 0;
-					nf++;
-					int w = ain_type_slot_width(mt);
-					if (w > 1)
-						m += w - 1;
-					continue;
-				}
-				int32_t tc = gd_ss_normalize_type_code(mt);
-				fields[nf].type1 = tc;
-				fields[nf].type2 = tc;
-				fields[nf].name = (char *)mname;
-				fields[nf].name_len = strlen(mname);
-				nf++;
+				fields[m].type1 = (int32_t)mt->data;
+				fields[m].type2 = gd_ss_compute_type2(mt);
+				fields[m].name = (char *)mname;
+				fields[m].name_len = strlen(mname);
 			}
 			struct gd_ss_bschema cand = {
 				.name = st->name ? st->name : "",
@@ -4444,35 +5174,45 @@ static int serialize_gd_structs(const char *filename, struct page *struct_page_l
 		b.objs[id].nr_vals = nf;
 		b.objs[id].val_idxs = xcalloc(max(nf, 1u), sizeof(uint32_t));
 
-		uint32_t fi = 0;
-		for (int m = 0; m < st->nr_members && fi < nf; m++) {
-			const char *mname = st->members[m].name ? st->members[m].name : "";
+		for (int m = 0; m < st->nr_members && (uint32_t)m < nf; m++) {
+			const char *mname = gd_ss_member_save_name(ain, &st->members[m]);
 			const struct ain_type *mt = &st->members[m].type;
-			if (!strcmp(mname, "<vtable>")) {
-				b.objs[id].val_idxs[fi++] = 0; /* vals[0] = 0 -> empty arr[0] */
+			int32_t ft1 = (int32_t)mt->data;
+			int32_t ft2 = gd_ss_compute_type2(mt);
+
+			if (mt->data == AIN_VOID || mt->data == AIN_DELEGATE || mt->data == AIN_REF_DELEGATE
+					|| !strcmp(mname, "<vtable>")) {
+				b.objs[id].val_idxs[m] = 0; /* vals[0] = 0 */
 				continue;
 			}
-			if (mt->data == AIN_VOID || mt->data == AIN_REF_DELEGATE)
-				continue;
-			if (mt->data == AIN_DELEGATE) {
-				b.objs[id].val_idxs[fi++] = 0;
+			if (!mname[0]) {
+				if (gd_ss_type_is_struct_or_iface(ft1, ft2))
+					b.objs[id].val_idxs[m] = gd_ss_builder_add_val(&b, -1);
+				else
+					b.objs[id].val_idxs[m] = 0;
 				continue;
 			}
 			if (mt->data == AIN_OPTION) {
 				int w = ain_type_slot_width(mt);
-				bool is_none = (p->values[m + w - 1].i != 0);
-				int32_t iv = (is_none || !mt->array_type)
+				bool is_none = (m + w <= p->nr_vars) ? (p->values[m + w - 1].i != 0) : true;
+				int32_t iv = (is_none || !mt->array_type || m >= p->nr_vars)
 					? -1
 					: gd_ss_vm_emit_value(&ctx, &b, &p->values[m], mt->array_type);
-				b.objs[id].val_idxs[fi++] = gd_ss_builder_add_val(&b, iv);
-				if (fi < nf)
-					b.objs[id].val_idxs[fi++] = gd_ss_builder_add_val(&b, is_none ? 1 : 0);
+				b.objs[id].val_idxs[m] = gd_ss_builder_add_val(&b, iv);
+				for (int k = 1; k < w && m + k < st->nr_members && (uint32_t)(m + k) < nf; k++) {
+					int32_t sv = (k == w - 1)
+						? (is_none ? 1 : 0)
+						: ((is_none || m + k >= p->nr_vars) ? -1 : p->values[m + k].i);
+					b.objs[id].val_idxs[m + k] = gd_ss_builder_add_val(&b, sv);
+				}
 				if (w > 1)
 					m += w - 1;
 				continue;
 			}
-			int32_t v = gd_ss_vm_emit_value(&ctx, &b, &p->values[m], mt);
-			b.objs[id].val_idxs[fi++] = gd_ss_builder_add_val(&b, v);
+			int32_t v = (m < p->nr_vars)
+				? gd_ss_vm_emit_value(&ctx, &b, &p->values[m], mt)
+				: (gd_ss_type_is_struct_or_iface(ft1, ft2) ? -1 : 0);
+			b.objs[id].val_idxs[m] = gd_ss_builder_add_val(&b, v);
 		}
 	}
 	free(sno_to_schema);
@@ -4482,7 +5222,7 @@ static int serialize_gd_structs(const char *filename, struct page *struct_page_l
 		struct ain_type et = p->a_type == AIN_ARRAY
 			? p->array.element_type
 			: (struct ain_type){ .data = array_type(p->a_type), .struc = p->array.struct_type };
-		int32_t ec = gd_ss_normalize_type_code(&et);
+		int32_t ec = gd_ss_compute_array_elem_type(&et);
 		int w = ain_type_slot_width(&et);
 		int len = p->nr_vars / w;
 
@@ -4490,7 +5230,7 @@ static int serialize_gd_structs(const char *filename, struct page *struct_page_l
 		b.arrays[aid].total = (uint32_t)len;
 		b.arrays[aid].elem_type = ec;
 		b.arrays[aid].elems = xcalloc((size_t)max(len, 1), sizeof(int32_t));
-		if (ec == AIN_IFACE) {
+		if (ec == AIN_IFACE || ec == AIN_IFACE_WRAP) {
 			for (int k = 0; k < len; k++)
 				b.arrays[aid].elems[k] = -1;
 		} else {
@@ -4504,7 +5244,7 @@ static int serialize_gd_structs(const char *filename, struct page *struct_page_l
 	free(ctx.slot_to_c4);
 	free(ctx.c4_to_slot);
 
-	char *path = resolve_struct_save_path(filename, save_folder);
+	char *path = resolve_struct_save_path(filename, save_folder, true);
 	uint8_t *existing_comment = NULL;
 	uint32_t existing_comment_len = 0;
 	bool has_comment = false;
@@ -4637,7 +5377,7 @@ static int serialize_x4ss_structs(const char *filename, struct page *struct_page
 		return 0;
 	}
 
-	char *path = resolve_struct_save_path(filename, save_folder);
+	char *path = resolve_struct_save_path(filename, save_folder, true);
 	uint8_t *existing_comment = NULL;
 	uint32_t existing_comment_len = 0;
 	bool has_comment = false;
@@ -4695,7 +5435,7 @@ int deserialize_structs(const char *filename, struct page *struct_page_list, boo
 		}
 	}
 
-	char *path = resolve_struct_save_path(filename, save_folder);
+	char *path = resolve_struct_save_path(filename, save_folder, false);
 	uint8_t *gd_raw = NULL;
 	uint32_t gd_ulen = 0;
 	if (gd_ss_decompress_file(path, &gd_raw, &gd_ulen)) {
@@ -4975,7 +5715,7 @@ int write_serialize_struct_comment(const char *filename, const struct string *co
 {
 	if (!filename)
 		return 0;
-	char *path = resolve_struct_save_path(filename, save_folder);
+	char *path = resolve_struct_save_path(filename, save_folder, true);
 	uint32_t uncomp_len = 0, comp_len = 0;
 	uint8_t *comp = NULL;
 	bool has_x4ss = x4ss_read_existing_parts(path, NULL, NULL, &uncomp_len, &comp, &comp_len);
@@ -4997,7 +5737,7 @@ int read_serialize_struct_comment(const char *filename, struct string **comment_
 {
 	if (!filename || !comment_out)
 		return 0;
-	char *path = resolve_struct_save_path(filename, save_folder);
+	char *path = resolve_struct_save_path(filename, save_folder, false);
 	uint8_t *gd_raw = NULL;
 	uint32_t gd_ulen = 0;
 	if (gd_ss_decompress_file(path, &gd_raw, &gd_ulen)) {
@@ -5042,62 +5782,241 @@ int read_serialize_struct_comment(const char *filename, struct string **comment_
 	return 1;
 }
 
-int write_group_save_comment(const char *keyname, const char *filename, const struct string *log)
+static char *make_comment_sidecar_path(const char *base)
 {
-	(void)keyname;
-	if (!filename)
-		return 0;
-	char *base = savedir_path(filename);
 	size_t blen = strlen(base);
 	char *cpath = xmalloc(blen + 9);
 	memcpy(cpath, base, blen);
 	memcpy(cpath + blen, ".comment", 9);
-	free(base);
+	return cpath;
+}
 
-	char *tmp = NULL;
-	FILE *fp = atomic_save_open(cpath, "wb", &tmp);
+static bool gsave_upgrade_and_set_comment(struct gsave *gs, const char *text, size_t len)
+{
+	if (!gs || gs->version < 7)
+		return false;
+	if (gs->version == 7) {
+		gs->version = 8;
+		gs->uk2 = 64;
+		bool has_sentinel = (gs->nr_globals > 0
+				&& gs->globals[gs->nr_globals - 1].type == AIN_VOID
+				&& gs->globals[gs->nr_globals - 1].name
+				&& gs->globals[gs->nr_globals - 1].name[0] == '\0');
+		if (!has_sentinel) {
+			gs->globals = xrealloc(gs->globals, (size_t)(gs->nr_globals + 1) * sizeof(*gs->globals));
+			memset(&gs->globals[gs->nr_globals], 0, sizeof(*gs->globals));
+			gs->globals[gs->nr_globals].type = AIN_VOID;
+			gs->globals[gs->nr_globals].name = xstrdup("");
+			gs->nr_globals++;
+		}
+	}
+	if (gs->comments) {
+		for (int32_t i = 0; i < gs->nr_comments; i++) {
+			if (gs->comments[i])
+				free_string(gs->comments[i]);
+		}
+		free(gs->comments);
+	}
+	gs->nr_comments = 1;
+	gs->comments = xcalloc(1, sizeof(struct string *));
+	gs->comments[0] = make_string(text ? text : "", (unsigned int)len);
+	return true;
+}
+
+int write_group_save_comment(const char *keyname, const char *filename, const struct string *log)
+{
+	if (!filename || !log)
+		return 0;
+	char *path = savedir_path(filename);
+	enum savefile_error err;
+	struct gsave *gs = gsave_read(path, &err);
+	if (!gs) {
+		WARNING("%s: %s", display_utf0(path), savefile_strerror(err));
+		free(path);
+		return 0;
+	}
+	if (keyname && keyname[0] && gs->key && !save_names_equal(keyname, gs->key)) {
+		WARNING("Attempted to write save comment with wrong key: expected '%s', got '%s'",
+				display_sjis0(gs->key), display_sjis1(keyname));
+		gsave_free(gs);
+		free(path);
+		return 0;
+	}
+	if (!gsave_upgrade_and_set_comment(gs, log->text, (size_t)log->size)) {
+		gsave_free(gs);
+		free(path);
+		return 0;
+	}
+
+	char *tmp_path = NULL;
+	FILE *fp = atomic_save_open(path, "wb", &tmp_path);
 	if (!fp) {
-		free(cpath);
+		WARNING("Failed to open save file %s: %s", display_utf0(path), strerror(errno));
+		gsave_free(gs);
+		free(path);
 		return 0;
 	}
-	size_t slen = log ? (size_t)log->size : 0;
-	bool ok = (slen == 0) || (fwrite(log->text, 1, slen, fp) == slen);
-	if (!ok) {
-		atomic_save_abort(fp, tmp);
-		free(cpath);
+
+	bool encrypt = ain ? !AIN_VERSION_GTE(ain, 6, 0) : (gs->version <= 5);
+	int compression_level = (ain ? AIN_VERSION_GTE(ain, 6, 0) : (gs->version >= 7)) ? 1 : 9;
+	err = gsave_write(gs, fp, encrypt, compression_level);
+	gsave_free(gs);
+	if (err != SAVEFILE_SUCCESS) {
+		WARNING("Failed to write save file: %s", savefile_strerror(err));
+		atomic_save_abort(fp, tmp_path);
+		free(path);
 		return 0;
 	}
-	ok = atomic_save_commit(fp, cpath, tmp, false);
-	free(cpath);
+	bool ok = atomic_save_commit(fp, path, tmp_path, false);
+	if (ok) {
+		char *cpath = make_comment_sidecar_path(path);
+		if (file_exists(cpath))
+			remove_utf8(cpath);
+		free(cpath);
+	}
+	free(path);
 	return ok ? 1 : 0;
 }
 
 int read_group_save_comment(const char *keyname, const char *filename, struct string **log_out)
 {
-	(void)keyname;
 	if (!filename || !log_out)
 		return 0;
-	char *base = savedir_path(filename);
-	size_t blen = strlen(base);
-	char *cpath = xmalloc(blen + 9);
-	memcpy(cpath, base, blen);
-	memcpy(cpath + blen, ".comment", 9);
-	free(base);
+	char *path = savedir_path(filename);
+	enum savefile_error err;
+	struct gsave *gs = gsave_read(path, &err);
+	if (gs) {
+		if (keyname && keyname[0] && gs->key && !save_names_equal(keyname, gs->key)) {
+			WARNING("Attempted to read save comment with wrong key: expected '%s', got '%s'",
+					display_sjis0(gs->key), display_sjis1(keyname));
+			gsave_free(gs);
+			free(path);
+			return 0;
+		}
+		if (gs->nr_comments > 0 && gs->comments && gs->comments[0]) {
+			const struct string *c = gs->comments[0];
+			if (c->size == 0 || cjk_is_ascii_only(c->text)) {
+				*log_out = string_dup(c);
+			} else {
+				bool src_is_gbk = gsave_detect_is_gbk(gs, NULL, keyname, gs->group, sys4_text_is_gbk);
+				if (gs->nr_strings == 0 && (!gs->key || cjk_is_ascii_only(gs->key))
+						&& (!gs->group || cjk_is_ascii_only(gs->group))) {
+					int bias = save_text_gbk_bias(c->text);
+					if (bias > 15)
+						src_is_gbk = true;
+					else if (bias < -15)
+						src_is_gbk = false;
+				}
+				*log_out = save_decode_vm_string(c->text, c->size, src_is_gbk);
+			}
+			gsave_free(gs);
+			free(path);
+			return 1;
+		}
+		gsave_free(gs);
+	}
 
+	/* Fallback for pre-existing AliceHub saves with legacy <file>.comment sidecars */
+	char *cpath = make_comment_sidecar_path(path);
+	free(path);
 	size_t len = 0;
 	uint8_t *data = file_read(cpath, &len);
 	free(cpath);
 	if (!data)
 		return 0;
-	*log_out = make_string((const char *)data, (unsigned int)len);
+	if (len == 0 || cjk_is_ascii_only((const char *)data)) {
+		*log_out = make_string((const char *)data, (unsigned int)len);
+	} else {
+		int bias = save_text_gbk_bias((const char *)data);
+		bool src_is_gbk = bias > 15 ? true : (bias < -15 ? false : sys4_text_is_gbk);
+		*log_out = save_decode_vm_string((const char *)data, len, src_is_gbk);
+	}
 	free(data);
 	return 1;
 }
 
 /* =========================================================================
- * Standalone X4SS -> Windows PC "GD\x01\x01 serialize_struct" Converter
+ * Standalone PC Export & X4SS / GD\x01\x01 Repair Helpers
  * (Must not dereference VM globals such as `ain` or `heap`.)
  * ========================================================================= */
+
+static int ext_ain_type_slot_width(const struct ain *a, const struct ain_type *type)
+{
+	if (!type)
+		return 1;
+	switch (type->data) {
+	case AIN_IFACE:
+	case AIN_IFACE_WRAP:
+	case AIN_REF_OPTION:
+	case AIN_REF_INT:
+	case AIN_REF_FLOAT:
+	case AIN_REF_BOOL:
+	case AIN_REF_LONG_INT:
+	case AIN_REF_ENUM:
+	case AIN_REF_FUNC_TYPE:
+		return 2;
+	case AIN_WRAP:
+		if (a && a->version < 14)
+			return 2;
+		if (!type->array_type)
+			return 1;
+		switch (type->array_type->data) {
+		case AIN_STRING:
+		case AIN_STRUCT:
+		case AIN_ARRAY:
+		case AIN_DELEGATE:
+		case AIN_ARRAY_TYPE:
+			return 1;
+		default:
+			return 2;
+		}
+	case AIN_OPTION:
+		return (type->array_type ? ext_ain_type_slot_width(a, type->array_type) : 1) + 1;
+	default:
+		return 1;
+	}
+}
+
+static int ext_ain_find_struct(const struct ain *a, const char *name, size_t len)
+{
+	if (!a || !name || len == 0)
+		return -1;
+	char stack_buf[256];
+	char *tmp = (len < sizeof(stack_buf)) ? stack_buf : xmalloc(len + 1);
+	memcpy(tmp, name, len);
+	tmp[len] = '\0';
+	int id = ain_get_struct((struct ain *)a, tmp);
+	if (id < 0) {
+		for (int i = 0; i < a->nr_structures; i++) {
+			if (a->structures[i].name && save_symbols_equal(a->structures[i].name, tmp)) {
+				id = i;
+				break;
+			}
+		}
+	}
+	if (tmp != stack_buf)
+		free(tmp);
+	return id;
+}
+
+static bool ext_cstr_eq_slice(const char *s, const char *slice, size_t slen)
+{
+	return s && strlen(s) == slen && (slen == 0 || memcmp(s, slice, slen) == 0);
+}
+
+static bool ext_sym_eq_slice(const char *s, const char *slice, size_t slen)
+{
+	if (!s || slen == 0)
+		return false;
+	char stack_buf[256];
+	char *tmp = (slen < sizeof(stack_buf)) ? stack_buf : xmalloc(slen + 1);
+	memcpy(tmp, slice, slen);
+	tmp[slen] = '\0';
+	bool eq = save_symbols_equal(s, tmp);
+	if (tmp != stack_buf)
+		free(tmp);
+	return eq;
+}
 
 static bool x4ss_get_cstr_slice(struct x4ss_reader *r, uint32_t *off_out, uint32_t *len_out)
 {
@@ -5117,11 +6036,6 @@ static bool x4ss_get_cstr_slice(struct x4ss_reader *r, uint32_t *off_out, uint32
 static int32_t x4ss_conv_norm_code(int32_t data)
 {
 	switch (data) {
-	case AIN_IFACE_WRAP:
-		return AIN_IFACE;
-	case AIN_ENUM2:
-	case AIN_REF_ENUM:
-		return AIN_ENUM;
 	case AIN_ARRAY_INT:
 	case AIN_ARRAY_FLOAT:
 	case AIN_ARRAY_STRING:
@@ -5130,7 +6044,6 @@ static int32_t x4ss_conv_norm_code(int32_t data)
 	case AIN_ARRAY_BOOL:
 	case AIN_ARRAY_LONG_INT:
 	case AIN_ARRAY_DELEGATE:
-	case AIN_REF_ARRAY:
 	case AIN_REF_ARRAY_INT:
 	case AIN_REF_ARRAY_FLOAT:
 	case AIN_REF_ARRAY_STRING:
@@ -5140,8 +6053,6 @@ static int32_t x4ss_conv_norm_code(int32_t data)
 	case AIN_REF_ARRAY_LONG_INT:
 	case AIN_REF_ARRAY_DELEGATE:
 		return AIN_ARRAY;
-	case AIN_REF_FUNC_TYPE:
-		return AIN_FUNC_TYPE;
 	default:
 		return data;
 	}
@@ -5168,7 +6079,7 @@ static bool x4ss_conv_read_type(struct x4ss_reader *r, int32_t *eff_data_out, in
 			return false;
 	}
 	if (dt == AIN_WRAP && has_inner)
-		*eff_data_out = inner_dt;
+		*eff_data_out = gd_ss_wrap_to_ref(inner_dt);
 	else
 		*eff_data_out = dt;
 	return true;
@@ -5211,6 +6122,7 @@ struct x4ss_conv_group {
 	uint32_t rep_oid;
 	uint32_t hash;
 	int32_t schema_id;
+	int ain_sno;
 	struct x4ss_conv_ftype *ftypes;
 };
 
@@ -5359,9 +6271,11 @@ static int32_t x4ss_conv_emit_scalar_or_ref(struct gd_ss_builder *b, const uint8
 {
 	switch (tag) {
 	case X4SS_VAL_NONE:
-		if (expected_type == AIN_ARRAY || expected_type == AIN_IFACE)
+		if (expected_type == AIN_ARRAY || expected_type == AIN_REF_ARRAY
+				|| expected_type == AIN_STRUCT || expected_type == AIN_REF_STRUCT
+				|| expected_type == AIN_IFACE || expected_type == AIN_IFACE_WRAP)
 			return -1;
-		if (expected_type == AIN_STRING)
+		if (expected_type == AIN_STRING || expected_type == AIN_REF_STRING)
 			return INT32_MAX;
 		return 0;
 	case X4SS_VAL_SCALAR:
@@ -5373,11 +6287,43 @@ static int32_t x4ss_conv_emit_scalar_or_ref(struct gd_ss_builder *b, const uint8
 		uint32_t oid = (raw_i > 0) ? (uint32_t)raw_i : 0;
 		if (oid > 0 && oid <= nr_objs && objs[oid].kind != X4SS_OBJ_NULL)
 			return (int32_t)objs[oid].gd_id;
-		return (expected_type == AIN_ARRAY || expected_type == AIN_IFACE) ? -1 : 0;
+		return (expected_type == AIN_ARRAY || expected_type == AIN_REF_ARRAY
+				|| expected_type == AIN_STRUCT || expected_type == AIN_REF_STRUCT
+				|| expected_type == AIN_IFACE || expected_type == AIN_IFACE_WRAP) ? -1 : 0;
 	}
 	default:
 		return 0;
 	}
+}
+
+static int x4ss_conv_find_field_for_member(const uint8_t *raw, const struct x4ss_conv_obj *o,
+		const struct ain_variable *v)
+{
+	if (v->name2 && v->name2[0]) {
+		for (uint32_t f = 0; f < o->count; f++) {
+			if (ext_cstr_eq_slice(v->name2, (const char *)(raw + o->fields[f].name_off), o->fields[f].name_len))
+				return (int)f;
+		}
+	}
+	if (v->name && v->name[0]) {
+		for (uint32_t f = 0; f < o->count; f++) {
+			if (ext_cstr_eq_slice(v->name, (const char *)(raw + o->fields[f].name_off), o->fields[f].name_len))
+				return (int)f;
+		}
+	}
+	if (v->name2 && v->name2[0]) {
+		for (uint32_t f = 0; f < o->count; f++) {
+			if (ext_sym_eq_slice(v->name2, (const char *)(raw + o->fields[f].name_off), o->fields[f].name_len))
+				return (int)f;
+		}
+	}
+	if (v->name && v->name[0]) {
+		for (uint32_t f = 0; f < o->count; f++) {
+			if (ext_sym_eq_slice(v->name, (const char *)(raw + o->fields[f].name_off), o->fields[f].name_len))
+				return (int)f;
+		}
+	}
+	return -1;
 }
 
 bool x4ss_is_container_file(const char *path)
@@ -5393,9 +6339,43 @@ bool x4ss_is_container_file(const char *path)
 	return is_x4ss;
 }
 
-bool x4ss_convert_to_gdss_file(const char *src_path, const char *dst_path)
+struct x4ss_conv_parsed {
+	uint8_t *raw;
+	uint32_t uncomp_len;
+	uint8_t *comment;
+	uint32_t clen;
+	uint32_t *raw_roots;
+	uint32_t nr_roots;
+	struct x4ss_conv_obj *objs;
+	uint32_t nr_objs;
+	uint32_t nr_c1;
+	uint32_t nr_c4;
+	struct x4ss_conv_group *groups;
+	uint32_t nr_groups;
+};
+
+static void x4ss_conv_free_parsed(struct x4ss_conv_parsed *p)
 {
-	if (!src_path || !dst_path)
+	if (!p)
+		return;
+	for (uint32_t gi = 0; gi < p->nr_groups; gi++)
+		free(p->groups[gi].ftypes);
+	free(p->groups);
+	for (uint32_t oid = 1; oid <= p->nr_objs; oid++) {
+		free(p->objs[oid].fields);
+		free(p->objs[oid].elems);
+	}
+	free(p->objs);
+	free(p->raw_roots);
+	free(p->raw);
+	free(p->comment);
+	memset(p, 0, sizeof(*p));
+}
+
+static bool x4ss_conv_parse_file(const char *src_path, struct x4ss_conv_parsed *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!src_path)
 		return false;
 
 	uint8_t *comment = NULL;
@@ -5419,7 +6399,6 @@ bool x4ss_convert_to_gdss_file(const char *src_path, const char *dst_path)
 		return false;
 	}
 
-	bool ok = false;
 	struct x4ss_reader r = { .data = raw, .len = uncomp_len, .pos = 0, .error = false };
 	uint32_t nr_roots = x4ss_get_u32(&r);
 	if (r.error || nr_roots > 1024u * 1024u || nr_roots * 4u > r.len - r.pos) {
@@ -5553,6 +6532,7 @@ bool x4ss_convert_to_gdss_file(const char *src_path, const char *dst_path)
 			groups[gid].rep_oid = oid;
 			groups[gid].hash = h;
 			groups[gid].schema_id = -1;
+			groups[gid].ain_sno = -1;
 			groups[gid].ftypes = xcalloc(max(o->count, 1u), sizeof(struct x4ss_conv_ftype));
 			for (uint32_t f = 0; f < o->count; f++)
 				groups[gid].ftypes[f].t1 = -1;
@@ -5578,106 +6558,26 @@ bool x4ss_convert_to_gdss_file(const char *src_path, const char *dst_path)
 		}
 	}
 
-	struct gd_ss_builder b;
-	gd_ss_builder_init(&b);
-	gd_ss_builder_reserve_objs(&b, nr_c1);
-	gd_ss_builder_reserve_arrays(&b, nr_c4);
-
-	int32_t *gd_roots = xcalloc(max(nr_roots, 1u), sizeof(int32_t));
-	for (uint32_t i = 0; i < nr_roots; i++)
-		gd_roots[i] = (int32_t)objs[raw_roots[i]].gd_id;
-	gd_ss_builder_set_roots(&b, gd_roots, nr_roots);
-	free(gd_roots);
-
-	for (uint32_t gi = 0; gi < nr_groups; gi++) {
-		const struct x4ss_conv_obj *rep = &objs[groups[gi].rep_oid];
-		const struct x4ss_conv_ftype *gft = groups[gi].ftypes;
-		uint32_t schema_nf = 0;
-		for (uint32_t f = 0; f < rep->count; f++)
-			schema_nf += (gft[f].t1 == AIN_OPTION) ? 2u : 1u;
-
-		struct gd_ss_bschema_field *fields = xcalloc(max(schema_nf, 1u), sizeof(*fields));
-		uint32_t fi = 0;
-		for (uint32_t f = 0; f < rep->count; f++) {
-			int32_t ft1 = (gft[f].t1 < 0) ? AIN_VOID : gft[f].t1;
-			int32_t ft2 = (gft[f].t1 < 0) ? AIN_VOID : gft[f].t2;
-			fields[fi].type1 = ft1;
-			fields[fi].type2 = ft2;
-			fields[fi].name = (char *)(raw + rep->fields[f].name_off);
-			fields[fi].name_len = rep->fields[f].name_len;
-			fi++;
-			if (ft1 == AIN_OPTION) {
-				fields[fi].type1 = AIN_VOID;
-				fields[fi].type2 = AIN_VOID;
-				fields[fi].name = "";
-				fields[fi].name_len = 0;
-				fi++;
-			}
-		}
-		struct gd_ss_bschema cand = {
-			.name = (char *)(raw + rep->sname_off),
-			.name_len = rep->sname_len,
-			.nr_fields = schema_nf,
-			.fields = fields,
-		};
-		groups[gi].schema_id = gd_ss_builder_intern_schema(&b, &cand);
-		free(fields);
-	}
-
-	for (uint32_t oid = 1; oid <= nr_objs; oid++) {
-		const struct x4ss_conv_obj *o = &objs[oid];
-		if (o->kind == X4SS_OBJ_STRUCT) {
-			const struct x4ss_conv_group *g = &groups[o->group_id];
-			const struct x4ss_conv_ftype *gft = g->ftypes;
-			uint32_t schema_nf = b.schemas[g->schema_id].nr_fields;
-			struct gd_ss_bobj *dst = &b.objs[o->gd_id];
-			dst->struct_def = g->schema_id;
-			dst->nr_vals = schema_nf;
-			dst->val_idxs = xcalloc(max(schema_nf, 1u), sizeof(uint32_t));
-
-			uint32_t fi = 0;
-			for (uint32_t f = 0; f < o->count && fi < schema_nf; f++) {
-				const struct x4ss_conv_val *v = &o->fields[f].val;
-				int32_t ft1 = (gft[f].t1 < 0) ? AIN_VOID : gft[f].t1;
-				int32_t ft2 = (gft[f].t1 < 0) ? AIN_VOID : gft[f].t2;
-				if (ft1 == AIN_OPTION) {
-					bool is_none = (v->tag != X4SS_VAL_OPTION) || v->opt_is_none;
-					int32_t iv = is_none
-						? -1
-						: x4ss_conv_emit_scalar_or_ref(&b, raw, objs, nr_objs,
-								v->opt_tag, v->i, v->str_off, v->str_len, ft2);
-					dst->val_idxs[fi++] = gd_ss_builder_add_val(&b, iv);
-					if (fi < schema_nf)
-						dst->val_idxs[fi++] = gd_ss_builder_add_val(&b, is_none ? 1 : 0);
-				} else {
-					int32_t gv = x4ss_conv_emit_scalar_or_ref(&b, raw, objs, nr_objs,
-							v->tag, v->i, v->str_off, v->str_len, ft1);
-					dst->val_idxs[fi++] = gd_ss_builder_add_val(&b, gv);
-				}
-			}
-		} else if (o->kind == X4SS_OBJ_ARRAY) {
-			struct gd_ss_barray *dst = &b.arrays[o->gd_id];
-			dst->rank = 1;
-			dst->total = o->count;
-			dst->elem_type = o->elem_type;
-			dst->elems = xcalloc(max(o->count, 1u), sizeof(int32_t));
-			for (uint32_t k = 0; k < o->count; k++) {
-				const struct x4ss_conv_val *ev = &o->elems[k];
-				dst->elems[k] = x4ss_conv_emit_scalar_or_ref(&b, raw, objs, nr_objs,
-						ev->tag, ev->i, ev->str_off, ev->str_len, o->elem_type);
-			}
-		}
-	}
-
-	gd_ss_builder_set_comment(&b, comment, clen, clen > 0);
-	ok = gd_ss_builder_write_file(&b, dst_path, false);
-	gd_ss_builder_free(&b);
+	free(grp_ht);
+	out->raw = raw;
+	out->uncomp_len = uncomp_len;
+	out->comment = comment;
+	out->clen = clen;
+	out->raw_roots = raw_roots;
+	out->nr_roots = nr_roots;
+	out->objs = objs;
+	out->nr_objs = nr_objs;
+	out->nr_c1 = nr_c1;
+	out->nr_c4 = nr_c4;
+	out->groups = groups;
+	out->nr_groups = nr_groups;
+	return true;
 
 fail:
+	free(grp_ht);
 	for (uint32_t gi = 0; gi < nr_groups; gi++)
 		free(groups[gi].ftypes);
 	free(groups);
-	free(grp_ht);
 	for (uint32_t oid = 1; oid <= nr_objs; oid++) {
 		free(objs[oid].fields);
 		free(objs[oid].elems);
@@ -5686,16 +6586,717 @@ fail:
 	free(raw_roots);
 	free(raw);
 	free(comment);
-	return ok;
+	return false;
 }
 
-bool savedata_export_pc_file(const char *src_path, const char *dst_path)
+static int32_t x4ss_conv_intern_inferred_schema(struct gd_ss_builder *b, const uint8_t *raw,
+		const struct x4ss_conv_obj *rep, const struct x4ss_conv_ftype *gft)
+{
+	uint32_t schema_nf = 0;
+	for (uint32_t f = 0; f < rep->count; f++)
+		schema_nf += (gft[f].t1 == AIN_OPTION) ? 2u : 1u;
+
+	struct gd_ss_bschema_field *fields = xcalloc(max(schema_nf, 1u), sizeof(*fields));
+	uint32_t fi = 0;
+	for (uint32_t f = 0; f < rep->count; f++) {
+		int32_t ft1 = (gft[f].t1 < 0) ? AIN_VOID : gft[f].t1;
+		int32_t ft2 = (gft[f].t1 < 0) ? AIN_VOID : gft[f].t2;
+		fields[fi].type1 = ft1;
+		fields[fi].type2 = ft2;
+		fields[fi].name = (char *)(raw + rep->fields[f].name_off);
+		fields[fi].name_len = rep->fields[f].name_len;
+		fi++;
+		if (ft1 == AIN_OPTION) {
+			fields[fi].type1 = AIN_VOID;
+			fields[fi].type2 = AIN_VOID;
+			fields[fi].name = "";
+			fields[fi].name_len = 0;
+			fi++;
+		}
+	}
+	struct gd_ss_bschema cand = {
+		.name = (char *)(raw + rep->sname_off),
+		.name_len = rep->sname_len,
+		.nr_fields = schema_nf,
+		.fields = fields,
+	};
+	int32_t sid = gd_ss_builder_intern_schema(b, &cand);
+	free(fields);
+	return sid;
+}
+
+static void x4ss_conv_emit_inferred_obj(struct gd_ss_builder *b, const uint8_t *raw,
+		const struct x4ss_conv_obj *objs, uint32_t nr_objs,
+		const struct x4ss_conv_obj *o, const struct x4ss_conv_group *g,
+		struct gd_ss_bobj *dst, uint32_t schema_nf)
+{
+	const struct x4ss_conv_ftype *gft = g->ftypes;
+	uint32_t fi = 0;
+	for (uint32_t f = 0; f < o->count && fi < schema_nf; f++) {
+		const struct x4ss_conv_val *v = &o->fields[f].val;
+		int32_t ft1 = (gft[f].t1 < 0) ? AIN_VOID : gft[f].t1;
+		int32_t ft2 = (gft[f].t1 < 0) ? AIN_VOID : gft[f].t2;
+		if (ft1 == AIN_OPTION) {
+			bool is_none = (v->tag != X4SS_VAL_OPTION) || v->opt_is_none;
+			int32_t iv = is_none
+				? -1
+				: x4ss_conv_emit_scalar_or_ref(b, raw, objs, nr_objs,
+						v->opt_tag, v->i, v->str_off, v->str_len, ft2);
+			dst->val_idxs[fi++] = gd_ss_builder_add_val(b, iv);
+			if (fi < schema_nf)
+				dst->val_idxs[fi++] = gd_ss_builder_add_val(b, is_none ? 1 : 0);
+		} else {
+			int32_t eff_t = (ft1 == AIN_WRAP) ? ft2 : ft1;
+			int32_t gv = x4ss_conv_emit_scalar_or_ref(b, raw, objs, nr_objs,
+					v->tag, v->i, v->str_off, v->str_len, eff_t);
+			dst->val_idxs[fi++] = gd_ss_builder_add_val(b, gv);
+		}
+	}
+}
+
+static void x4ss_conv_emit_array(struct gd_ss_builder *b, const uint8_t *raw,
+		const struct x4ss_conv_obj *objs, uint32_t nr_objs, const struct x4ss_conv_obj *o)
+{
+	struct gd_ss_barray *dst = &b->arrays[o->gd_id];
+	dst->rank = 1;
+	dst->total = o->count;
+	dst->elem_type = o->elem_type;
+	dst->elems = xcalloc(max(o->count, 1u), sizeof(int32_t));
+	for (uint32_t k = 0; k < o->count; k++) {
+		const struct x4ss_conv_val *ev = &o->elems[k];
+		dst->elems[k] = x4ss_conv_emit_scalar_or_ref(b, raw, objs, nr_objs,
+				ev->tag, ev->i, ev->str_off, ev->str_len, o->elem_type);
+	}
+}
+
+/* Self-contained .ain-free / utfsjis-free X4SS -> GD\x01\x01 conversion (used by Switch Hub). */
+bool x4ss_convert_to_gdss_file(const char *src_path, const char *dst_path)
 {
 	if (!src_path || !dst_path)
 		return false;
-	if (x4ss_is_container_file(src_path))
+
+	struct x4ss_conv_parsed p;
+	if (!x4ss_conv_parse_file(src_path, &p))
+		return false;
+
+	struct gd_ss_builder b;
+	gd_ss_builder_init(&b);
+	gd_ss_builder_reserve_objs(&b, p.nr_c1);
+	gd_ss_builder_reserve_arrays(&b, p.nr_c4);
+
+	int32_t *gd_roots = xcalloc(max(p.nr_roots, 1u), sizeof(int32_t));
+	for (uint32_t i = 0; i < p.nr_roots; i++)
+		gd_roots[i] = (int32_t)p.objs[p.raw_roots[i]].gd_id;
+	gd_ss_builder_set_roots(&b, gd_roots, p.nr_roots);
+	free(gd_roots);
+
+	for (uint32_t gi = 0; gi < p.nr_groups; gi++) {
+		const struct x4ss_conv_obj *rep = &p.objs[p.groups[gi].rep_oid];
+		p.groups[gi].schema_id = x4ss_conv_intern_inferred_schema(&b, p.raw, rep, p.groups[gi].ftypes);
+	}
+
+	for (uint32_t oid = 1; oid <= p.nr_objs; oid++) {
+		const struct x4ss_conv_obj *o = &p.objs[oid];
+		if (o->kind == X4SS_OBJ_STRUCT) {
+			const struct x4ss_conv_group *g = &p.groups[o->group_id];
+			uint32_t schema_nf = b.schemas[g->schema_id].nr_fields;
+			struct gd_ss_bobj *dst = &b.objs[o->gd_id];
+			dst->struct_def = g->schema_id;
+			dst->nr_vals = schema_nf;
+			dst->val_idxs = xcalloc(max(schema_nf, 1u), sizeof(uint32_t));
+			x4ss_conv_emit_inferred_obj(&b, p.raw, p.objs, p.nr_objs, o, g, dst, schema_nf);
+		} else if (o->kind == X4SS_OBJ_ARRAY) {
+			x4ss_conv_emit_array(&b, p.raw, p.objs, p.nr_objs, o);
+		}
+	}
+
+	gd_ss_builder_set_comment(&b, p.comment, p.clen, p.clen > 0);
+	bool ok = gd_ss_builder_write_file(&b, dst_path, false);
+	gd_ss_builder_free(&b);
+	x4ss_conv_free_parsed(&p);
+	return ok;
+}
+
+static bool x4ss_convert_to_gdss_file_with_ain(const char *src_path, const char *dst_path, const struct ain *ext_ain)
+{
+	if (!src_path || !dst_path)
+		return false;
+	if (!ext_ain)
 		return x4ss_convert_to_gdss_file(src_path, dst_path);
 
+	struct x4ss_conv_parsed p;
+	if (!x4ss_conv_parse_file(src_path, &p))
+		return false;
+
+	struct gd_ss_builder b;
+	gd_ss_builder_init(&b);
+	gd_ss_builder_reserve_objs(&b, p.nr_c1);
+	gd_ss_builder_reserve_arrays(&b, p.nr_c4);
+
+	int32_t *gd_roots = xcalloc(max(p.nr_roots, 1u), sizeof(int32_t));
+	for (uint32_t i = 0; i < p.nr_roots; i++)
+		gd_roots[i] = (int32_t)p.objs[p.raw_roots[i]].gd_id;
+	gd_ss_builder_set_roots(&b, gd_roots, p.nr_roots);
+	free(gd_roots);
+
+	for (uint32_t gi = 0; gi < p.nr_groups; gi++) {
+		const struct x4ss_conv_obj *rep = &p.objs[p.groups[gi].rep_oid];
+		int sno = ext_ain_find_struct(ext_ain, (const char *)(p.raw + rep->sname_off), rep->sname_len);
+		p.groups[gi].ain_sno = sno;
+		if (sno >= 0 && sno < ext_ain->nr_structures) {
+			const struct ain_struct *st = &ext_ain->structures[sno];
+			uint32_t nf = (uint32_t)st->nr_members;
+			struct gd_ss_bschema_field *fields = xcalloc(max(nf, 1u), sizeof(*fields));
+			for (int m = 0; m < st->nr_members; m++) {
+				const char *mname = gd_ss_member_save_name(ext_ain, &st->members[m]);
+				fields[m].type1 = (int32_t)st->members[m].type.data;
+				fields[m].type2 = gd_ss_compute_type2(&st->members[m].type);
+				fields[m].name = (char *)mname;
+				fields[m].name_len = strlen(mname);
+			}
+			struct gd_ss_bschema cand = {
+				.name = st->name ? st->name : "",
+				.name_len = st->name ? strlen(st->name) : 0,
+				.nr_fields = nf,
+				.fields = fields,
+			};
+			p.groups[gi].schema_id = gd_ss_builder_intern_schema(&b, &cand);
+			free(fields);
+		} else {
+			p.groups[gi].schema_id = x4ss_conv_intern_inferred_schema(&b, p.raw, rep, p.groups[gi].ftypes);
+		}
+	}
+
+	for (uint32_t oid = 1; oid <= p.nr_objs; oid++) {
+		const struct x4ss_conv_obj *o = &p.objs[oid];
+		if (o->kind == X4SS_OBJ_STRUCT) {
+			const struct x4ss_conv_group *g = &p.groups[o->group_id];
+			uint32_t schema_nf = b.schemas[g->schema_id].nr_fields;
+			struct gd_ss_bobj *dst = &b.objs[o->gd_id];
+			dst->struct_def = g->schema_id;
+			dst->nr_vals = schema_nf;
+			dst->val_idxs = xcalloc(max(schema_nf, 1u), sizeof(uint32_t));
+
+			if (g->ain_sno >= 0 && g->ain_sno < ext_ain->nr_structures) {
+				const struct ain_struct *st = &ext_ain->structures[g->ain_sno];
+				for (int m = 0; m < st->nr_members && (uint32_t)m < schema_nf; m++) {
+					const struct ain_type *mt = &st->members[m].type;
+					const char *mname = gd_ss_member_save_name(ext_ain, &st->members[m]);
+					int32_t ft1 = (int32_t)mt->data;
+					int32_t ft2 = gd_ss_compute_type2(mt);
+					if (mt->data == AIN_VOID || mt->data == AIN_DELEGATE || mt->data == AIN_REF_DELEGATE
+							|| !strcmp(mname, "<vtable>")) {
+						dst->val_idxs[m] = 0;
+						continue;
+					}
+					if (!mname[0]) {
+						dst->val_idxs[m] = gd_ss_type_is_struct_or_iface(ft1, ft2)
+							? gd_ss_builder_add_val(&b, -1) : 0;
+						continue;
+					}
+					int xf = x4ss_conv_find_field_for_member(p.raw, o, &st->members[m]);
+					if (mt->data == AIN_OPTION) {
+						int w = ext_ain_type_slot_width(ext_ain, mt);
+						bool is_none = true;
+						int32_t iv = -1;
+						if (xf >= 0 && o->fields[xf].val.tag == X4SS_VAL_OPTION
+								&& !o->fields[xf].val.opt_is_none) {
+							const struct x4ss_conv_val *v = &o->fields[xf].val;
+							is_none = false;
+							iv = x4ss_conv_emit_scalar_or_ref(&b, p.raw, p.objs, p.nr_objs,
+									v->opt_tag, v->i, v->str_off, v->str_len, ft2);
+						}
+						dst->val_idxs[m] = gd_ss_builder_add_val(&b, iv);
+						for (int k = 1; k < w && m + k < st->nr_members && (uint32_t)(m + k) < schema_nf; k++) {
+							int32_t sv = (k == w - 1) ? (is_none ? 1 : 0) : (is_none ? -1 : 0);
+							dst->val_idxs[m + k] = gd_ss_builder_add_val(&b, sv);
+						}
+						if (w > 1)
+							m += w - 1;
+						continue;
+					}
+					int32_t eff_t = (ft1 == AIN_WRAP) ? ft2 : ft1;
+					int32_t gv;
+					if (xf >= 0) {
+						const struct x4ss_conv_val *v = &o->fields[xf].val;
+						gv = x4ss_conv_emit_scalar_or_ref(&b, p.raw, p.objs, p.nr_objs,
+								v->tag, v->i, v->str_off, v->str_len, eff_t);
+					} else if (gd_ss_type_is_struct_or_iface(ft1, ft2)
+							|| eff_t == AIN_ARRAY || eff_t == AIN_REF_ARRAY) {
+						gv = -1;
+					} else if (eff_t == AIN_STRING || eff_t == AIN_REF_STRING) {
+						gv = INT32_MAX;
+					} else {
+						gv = 0;
+					}
+					dst->val_idxs[m] = gd_ss_builder_add_val(&b, gv);
+				}
+			} else {
+				x4ss_conv_emit_inferred_obj(&b, p.raw, p.objs, p.nr_objs, o, g, dst, schema_nf);
+			}
+		} else if (o->kind == X4SS_OBJ_ARRAY) {
+			x4ss_conv_emit_array(&b, p.raw, p.objs, p.nr_objs, o);
+		}
+	}
+
+	gd_ss_builder_set_comment(&b, p.comment, p.clen, p.clen > 0);
+	bool ok = gd_ss_builder_write_file(&b, dst_path, false);
+	gd_ss_builder_free(&b);
+	x4ss_conv_free_parsed(&p);
+	return ok;
+}
+
+static int gd_ss_find_old_field_for_member(const struct gd_ss_struct_def *sd, const struct ain_variable *v)
+{
+	if (!sd || !v)
+		return -1;
+	if (v->name2 && v->name2[0]) {
+		for (uint32_t fi = 0; fi < sd->nr_fields; fi++) {
+			const char *fn = sd->fields[fi].name;
+			if (sd->fields[fi].type1 != AIN_VOID && fn && fn[0] && !strcmp(v->name2, fn))
+				return (int)fi;
+		}
+	}
+	if (v->name && v->name[0]) {
+		for (uint32_t fi = 0; fi < sd->nr_fields; fi++) {
+			const char *fn = sd->fields[fi].name;
+			if (sd->fields[fi].type1 != AIN_VOID && fn && fn[0] && !strcmp(v->name, fn))
+				return (int)fi;
+		}
+	}
+	if (v->name2 && v->name2[0]) {
+		for (uint32_t fi = 0; fi < sd->nr_fields; fi++) {
+			const char *fn = sd->fields[fi].name;
+			if (sd->fields[fi].type1 != AIN_VOID && fn && fn[0] && save_symbols_equal(v->name2, fn))
+				return (int)fi;
+		}
+	}
+	if (v->name && v->name[0]) {
+		for (uint32_t fi = 0; fi < sd->nr_fields; fi++) {
+			const char *fn = sd->fields[fi].name;
+			if (sd->fields[fi].type1 != AIN_VOID && fn && fn[0] && save_symbols_equal(v->name, fn))
+				return (int)fi;
+		}
+	}
+	return -1;
+}
+
+static void gd_ss_barray_copy_from_parsed(struct gd_ss_barray *dst, const struct gd_ss_array *sa,
+		int32_t elem_type_override)
+{
+	free(dst->elems);
+	dst->elems = NULL;
+	if (dst->flats) {
+		for (uint32_t fi = 0; fi < dst->nr_flats; fi++)
+			free(dst->flats[fi].elems);
+		free(dst->flats);
+		dst->flats = NULL;
+	}
+	dst->nr_flats = 0;
+	dst->total = 0;
+	dst->elem_type = 0;
+	memset(dst->dims, 0, sizeof(dst->dims));
+
+	if (sa->rank <= 0) {
+		dst->rank = sa->rank < 0 ? sa->rank : -1;
+		return;
+	}
+	if (sa->rank > 1 && sa->rank <= 16) {
+		dst->rank = sa->rank;
+		for (int32_t d = 0; d < sa->rank; d++)
+			dst->dims[d] = sa->dims[d];
+		dst->nr_flats = sa->nr_flats;
+		if (sa->nr_flats > 0) {
+			dst->flats = xcalloc(sa->nr_flats, sizeof(*dst->flats));
+			for (uint32_t fi = 0; fi < sa->nr_flats; fi++) {
+				uint32_t cnt = (sa->flats && fi < sa->nr_flats) ? sa->flats[fi].count : (fi == 0 ? sa->count : 0);
+				int32_t raw_et = (sa->flats && fi < sa->nr_flats) ? sa->flats[fi].elem_type : sa->elem_type;
+				const uint8_t *raw_elems = (sa->flats && fi < sa->nr_flats) ? sa->flats[fi].elems_le : (fi == 0 ? sa->elems_le : NULL);
+				int32_t et = (elem_type_override >= 0) ? elem_type_override : raw_et;
+				bool is_struct_elem = gd_ss_type_is_struct_or_iface(et, et);
+				dst->flats[fi].total = cnt;
+				dst->flats[fi].elem_type = et;
+				dst->flats[fi].elems = cnt > 0 ? xcalloc(cnt, sizeof(int32_t)) : NULL;
+				for (uint32_t k = 0; k < cnt; k++) {
+					int32_t ev = gd_read_i32_le(raw_elems + k * 4u);
+					if (is_struct_elem && ev == 0)
+						ev = -1;
+					dst->flats[fi].elems[k] = ev;
+				}
+			}
+		}
+		return;
+	}
+
+	int32_t et = (elem_type_override >= 0) ? elem_type_override : sa->elem_type;
+	bool is_struct_elem = gd_ss_type_is_struct_or_iface(et, et);
+	dst->rank = 1;
+	dst->total = sa->count;
+	dst->elem_type = et;
+	dst->elems = sa->count > 0 ? xcalloc(sa->count, sizeof(int32_t)) : NULL;
+	for (uint32_t k = 0; k < sa->count; k++) {
+		int32_t ev = gd_read_i32_le(sa->elems_le + k * 4u);
+		if (is_struct_elem && ev == 0)
+			ev = -1;
+		dst->elems[k] = ev;
+	}
+}
+
+/* Self-contained .ain-free / utfsjis-free GD\x01\x01 repair: fixes 0 -> -1 null structs & multi-root objs[0]. */
+static bool gd_ss_repair_raw_nulls(uint8_t *gd_raw, uint32_t gd_ulen, const char *dst_path)
+{
+	struct gd_ss_parsed parsed;
+	if (!gd_ss_parse(gd_raw, gd_ulen, &parsed)) {
+		free(gd_raw);
+		return false;
+	}
+
+	struct gd_ss_builder b;
+	gd_ss_builder_init(&b);
+
+	/* Preserve C3 string pool 1-to-1 by index */
+	if (parsed.nr_strings > 0) {
+		b.cap_strings = parsed.nr_strings;
+		b.nr_strings = parsed.nr_strings;
+		b.strings = xcalloc(parsed.nr_strings, sizeof(char *));
+		b.string_lens = xcalloc(parsed.nr_strings, sizeof(size_t));
+		for (uint32_t i = 0; i < parsed.nr_strings; i++) {
+			size_t slen = parsed.strings[i].len;
+			b.strings[i] = xmalloc(slen + 1);
+			if (slen > 0)
+				memcpy(b.strings[i], parsed.strings[i].ptr, slen);
+			b.strings[i][slen] = '\0';
+			b.string_lens[i] = slen;
+		}
+	}
+
+	gd_ss_builder_reserve_objs(&b, max(parsed.nr_objs, 1u));
+	gd_ss_builder_reserve_arrays(&b, max(parsed.nr_arrays, 1u));
+	gd_ss_builder_set_roots(&b, parsed.root_ids, parsed.nr_roots);
+
+	uint32_t nr_defs = parsed.nr_struct_defs;
+	int32_t *new_schema_ids = xcalloc(max(nr_defs, 1u), sizeof(int32_t));
+	for (uint32_t si = 0; si < nr_defs; si++) {
+		const struct gd_ss_struct_def *sd = &parsed.struct_defs[si];
+		struct gd_ss_bschema_field *fields = xcalloc(max(sd->nr_fields, 1u), sizeof(*fields));
+		for (uint32_t fi = 0; fi < sd->nr_fields; fi++) {
+			const char *fn = sd->fields[fi].name ? sd->fields[fi].name : "";
+			fields[fi].type1 = sd->fields[fi].type1;
+			fields[fi].type2 = sd->fields[fi].type2;
+			fields[fi].name = (char *)fn;
+			fields[fi].name_len = strlen(fn);
+		}
+		struct gd_ss_bschema cand = {
+			.name = (char *)(sd->name ? sd->name : ""),
+			.name_len = sd->name ? strlen(sd->name) : 0,
+			.nr_fields = sd->nr_fields,
+			.fields = fields,
+		};
+		new_schema_ids[si] = gd_ss_builder_intern_schema(&b, &cand);
+		free(fields);
+	}
+
+	for (uint32_t id = 1; id < parsed.nr_objs; id++) {
+		const struct gd_ss_obj *old_obj = &parsed.objs[id];
+		int32_t sd_idx = old_obj->struct_def;
+		if (sd_idx < 0 || (uint32_t)sd_idx >= nr_defs) {
+			b.objs[id].struct_def = sd_idx;
+			b.objs[id].nr_vals = 0;
+			continue;
+		}
+		const struct gd_ss_struct_def *old_sd = &parsed.struct_defs[sd_idx];
+		uint32_t nf = old_obj->nr_vals;
+		b.objs[id].struct_def = new_schema_ids[sd_idx];
+		b.objs[id].nr_vals = nf;
+		b.objs[id].val_idxs = xcalloc(max(nf, 1u), sizeof(uint32_t));
+		for (uint32_t fi = 0; fi < nf; fi++) {
+			uint32_t v_idx = gd_read_u32_le(old_obj->val_idxs_le + fi * 4u);
+			int32_t raw_val = (v_idx < parsed.nr_vals)
+				? gd_read_i32_le(parsed.vals_le + v_idx * 4u) : 0;
+			if (fi < old_sd->nr_fields
+					&& gd_ss_type_is_struct_or_iface(old_sd->fields[fi].type1, old_sd->fields[fi].type2)
+					&& raw_val == 0) {
+				raw_val = -1;
+			}
+			b.objs[id].val_idxs[fi] = gd_ss_builder_add_val(&b, raw_val);
+		}
+	}
+
+	for (uint32_t ai = 0; ai < parsed.nr_arrays; ai++) {
+		gd_ss_barray_copy_from_parsed(&b.arrays[ai], &parsed.arrays[ai], -1);
+	}
+
+	gd_ss_builder_set_comment(&b, (const uint8_t *)parsed.comment, parsed.comment_len, parsed.has_comment);
+	bool ok = gd_ss_builder_write_file(&b, dst_path, false);
+
+	free(new_schema_ids);
+	gd_ss_builder_free(&b);
+	gd_ss_free_parsed(&parsed);
+	return ok;
+}
+
+static bool gd_ss_repair_raw_with_ain(uint8_t *gd_raw, uint32_t gd_ulen, const char *dst_path,
+		const struct ain *ext_ain)
+{
+	if (!ext_ain)
+		return gd_ss_repair_raw_nulls(gd_raw, gd_ulen, dst_path);
+
+	struct gd_ss_parsed parsed;
+	if (!gd_ss_parse(gd_raw, gd_ulen, &parsed)) {
+		free(gd_raw);
+		return false;
+	}
+
+	struct gd_ss_builder b;
+	gd_ss_builder_init(&b);
+
+	/* Preserve C3 string pool 1-to-1 by index */
+	if (parsed.nr_strings > 0) {
+		b.cap_strings = parsed.nr_strings;
+		b.nr_strings = parsed.nr_strings;
+		b.strings = xcalloc(parsed.nr_strings, sizeof(char *));
+		b.string_lens = xcalloc(parsed.nr_strings, sizeof(size_t));
+		for (uint32_t i = 0; i < parsed.nr_strings; i++) {
+			size_t slen = parsed.strings[i].len;
+			b.strings[i] = xmalloc(slen + 1);
+			if (slen > 0)
+				memcpy(b.strings[i], parsed.strings[i].ptr, slen);
+			b.strings[i][slen] = '\0';
+			b.string_lens[i] = slen;
+		}
+	}
+
+	gd_ss_builder_reserve_objs(&b, max(parsed.nr_objs, 1u));
+	gd_ss_builder_reserve_arrays(&b, max(parsed.nr_arrays, 1u));
+	gd_ss_builder_set_roots(&b, parsed.root_ids, parsed.nr_roots);
+
+	uint32_t nr_defs = parsed.nr_struct_defs;
+	int *schema_snos = xcalloc(max(nr_defs, 1u), sizeof(int));
+	int32_t *new_schema_ids = xcalloc(max(nr_defs, 1u), sizeof(int32_t));
+	int **schema_old_fi = xcalloc(max(nr_defs, 1u), sizeof(int *));
+
+	for (uint32_t si = 0; si < nr_defs; si++) {
+		const struct gd_ss_struct_def *sd = &parsed.struct_defs[si];
+		int sno = sd->name ? ext_ain_find_struct(ext_ain, sd->name, strlen(sd->name)) : -1;
+		schema_snos[si] = sno;
+
+		if (sno >= 0 && sno < ext_ain->nr_structures) {
+			const struct ain_struct *st = &ext_ain->structures[sno];
+			uint32_t nf = (uint32_t)st->nr_members;
+			struct gd_ss_bschema_field *fields = xcalloc(max(nf, 1u), sizeof(*fields));
+			schema_old_fi[si] = xcalloc(max(nf, 1u), sizeof(int));
+			for (int m = 0; m < st->nr_members; m++) {
+				const char *mname = gd_ss_member_save_name(ext_ain, &st->members[m]);
+				fields[m].type1 = (int32_t)st->members[m].type.data;
+				fields[m].type2 = gd_ss_compute_type2(&st->members[m].type);
+				fields[m].name = (char *)mname;
+				fields[m].name_len = strlen(mname);
+				if (st->members[m].type.data == AIN_VOID || !mname[0] || !strcmp(mname, "<vtable>"))
+					schema_old_fi[si][m] = -1;
+				else
+					schema_old_fi[si][m] = gd_ss_find_old_field_for_member(sd, &st->members[m]);
+			}
+			struct gd_ss_bschema cand = {
+				.name = st->name ? st->name : "",
+				.name_len = st->name ? strlen(st->name) : 0,
+				.nr_fields = nf,
+				.fields = fields,
+			};
+			new_schema_ids[si] = gd_ss_builder_intern_schema(&b, &cand);
+			free(fields);
+		} else {
+			struct gd_ss_bschema_field *fields = xcalloc(max(sd->nr_fields, 1u), sizeof(*fields));
+			for (uint32_t fi = 0; fi < sd->nr_fields; fi++) {
+				const char *fn = sd->fields[fi].name ? sd->fields[fi].name : "";
+				fields[fi].type1 = sd->fields[fi].type1;
+				fields[fi].type2 = sd->fields[fi].type2;
+				fields[fi].name = (char *)fn;
+				fields[fi].name_len = strlen(fn);
+			}
+			struct gd_ss_bschema cand = {
+				.name = (char *)(sd->name ? sd->name : ""),
+				.name_len = sd->name ? strlen(sd->name) : 0,
+				.nr_fields = sd->nr_fields,
+				.fields = fields,
+			};
+			new_schema_ids[si] = gd_ss_builder_intern_schema(&b, &cand);
+			free(fields);
+		}
+	}
+
+	int32_t *arr_repaired_elem_type = xmalloc(max(parsed.nr_arrays, 1u) * sizeof(int32_t));
+	for (uint32_t ai = 0; ai < max(parsed.nr_arrays, 1u); ai++)
+		arr_repaired_elem_type[ai] = -1;
+
+	for (uint32_t id = 1; id < parsed.nr_objs; id++) {
+		const struct gd_ss_obj *old_obj = &parsed.objs[id];
+		int32_t sd_idx = old_obj->struct_def;
+		if (sd_idx < 0 || (uint32_t)sd_idx >= nr_defs) {
+			b.objs[id].struct_def = sd_idx;
+			b.objs[id].nr_vals = 0;
+			continue;
+		}
+		const struct gd_ss_struct_def *old_sd = &parsed.struct_defs[sd_idx];
+		int32_t new_sd = new_schema_ids[sd_idx];
+		int sno = schema_snos[sd_idx];
+
+		if (sno >= 0 && sno < ext_ain->nr_structures) {
+			const struct ain_struct *st = &ext_ain->structures[sno];
+			uint32_t nf = (uint32_t)st->nr_members;
+			b.objs[id].struct_def = new_sd;
+			b.objs[id].nr_vals = nf;
+			b.objs[id].val_idxs = xcalloc(max(nf, 1u), sizeof(uint32_t));
+
+			for (int m = 0; m < st->nr_members; m++) {
+				const char *mname = gd_ss_member_save_name(ext_ain, &st->members[m]);
+				const struct ain_type *mt = &st->members[m].type;
+				int32_t ft1 = (int32_t)mt->data;
+				int32_t ft2 = gd_ss_compute_type2(mt);
+
+				if (mt->data == AIN_VOID || mt->data == AIN_DELEGATE || mt->data == AIN_REF_DELEGATE
+						|| !strcmp(mname, "<vtable>")) {
+					b.objs[id].val_idxs[m] = 0;
+					continue;
+				}
+				if (!mname[0]) {
+					b.objs[id].val_idxs[m] = gd_ss_type_is_struct_or_iface(ft1, ft2)
+						? gd_ss_builder_add_val(&b, -1) : 0;
+					continue;
+				}
+
+				int old_fi = schema_old_fi[sd_idx][m];
+				if (mt->data == AIN_OPTION) {
+					int w = ext_ain_type_slot_width(ext_ain, mt);
+					bool is_none = true;
+					int32_t raw_val = -1;
+					int32_t mid_val = -1;
+					if (old_fi >= 0 && (uint32_t)old_fi < old_obj->nr_vals) {
+						uint32_t v_idx = gd_read_u32_le(old_obj->val_idxs_le + (uint32_t)old_fi * 4u);
+						if (v_idx < parsed.nr_vals)
+							raw_val = gd_read_i32_le(parsed.vals_le + v_idx * 4u);
+						uint32_t none_off = (w > 1) ? (uint32_t)(w - 1) : 1u;
+						uint32_t old_none_fi = UINT32_MAX;
+						if ((uint32_t)old_fi + none_off < old_sd->nr_fields
+								&& (uint32_t)old_fi + none_off < old_obj->nr_vals
+								&& old_sd->fields[(uint32_t)old_fi + none_off].type1 == AIN_VOID) {
+							old_none_fi = (uint32_t)old_fi + none_off;
+						} else if ((uint32_t)old_fi + 1u < old_sd->nr_fields
+								&& (uint32_t)old_fi + 1u < old_obj->nr_vals
+								&& old_sd->fields[(uint32_t)old_fi + 1u].type1 == AIN_VOID) {
+							old_none_fi = (uint32_t)old_fi + 1u;
+						}
+						if (old_none_fi != UINT32_MAX) {
+							uint32_t nv_idx = gd_read_u32_le(old_obj->val_idxs_le + old_none_fi * 4u);
+							if (nv_idx < parsed.nr_vals)
+								is_none = (gd_read_i32_le(parsed.vals_le + nv_idx * 4u) != 0);
+						}
+						if (w >= 3 && old_none_fi == (uint32_t)old_fi + (uint32_t)(w - 1)) {
+							uint32_t mv_idx = gd_read_u32_le(old_obj->val_idxs_le + ((uint32_t)old_fi + 1u) * 4u);
+							if (mv_idx < parsed.nr_vals)
+								mid_val = gd_read_i32_le(parsed.vals_le + mv_idx * 4u);
+						} else if (!is_none) {
+							mid_val = 0;
+						}
+					}
+					if (is_none) {
+						b.objs[id].val_idxs[m] = gd_ss_builder_add_val(&b, -1);
+						for (int k = 1; k < w && m + k < st->nr_members; k++) {
+							int32_t sv = (k == w - 1) ? 1 : -1;
+							b.objs[id].val_idxs[m + k] = gd_ss_builder_add_val(&b, sv);
+						}
+					} else {
+						if (gd_ss_type_is_struct_or_iface(ft1, ft2) && raw_val == 0)
+							raw_val = -1;
+						if ((ft2 == AIN_ARRAY || ft2 == AIN_REF_ARRAY) && mt->array_type) {
+							const struct ain_type *arr_t = mt->array_type;
+							while (arr_t->data == AIN_WRAP && arr_t->array_type)
+								arr_t = arr_t->array_type;
+							if (arr_t->array_type && raw_val > 0 && (uint32_t)raw_val < parsed.nr_arrays)
+								arr_repaired_elem_type[raw_val] = gd_ss_compute_array_elem_type(arr_t->array_type);
+						}
+						b.objs[id].val_idxs[m] = gd_ss_builder_add_val(&b, raw_val);
+						for (int k = 1; k < w && m + k < st->nr_members; k++) {
+							int32_t sv = (k == w - 1) ? 0 : (k == 1 ? mid_val : 0);
+							b.objs[id].val_idxs[m + k] = gd_ss_builder_add_val(&b, sv);
+						}
+					}
+					if (w > 1)
+						m += w - 1;
+					continue;
+				}
+
+				int32_t raw_val = 0;
+				bool found = false;
+				if (old_fi >= 0 && (uint32_t)old_fi < old_obj->nr_vals) {
+					uint32_t v_idx = gd_read_u32_le(old_obj->val_idxs_le + (uint32_t)old_fi * 4u);
+					if (v_idx < parsed.nr_vals) {
+						raw_val = gd_read_i32_le(parsed.vals_le + v_idx * 4u);
+						found = true;
+					}
+				}
+				int32_t eff_t = (ft1 == AIN_WRAP) ? ft2 : ft1;
+				if (!found) {
+					if (gd_ss_type_is_struct_or_iface(ft1, ft2)
+							|| eff_t == AIN_ARRAY || eff_t == AIN_REF_ARRAY)
+						raw_val = -1;
+					else if (eff_t == AIN_STRING || eff_t == AIN_REF_STRING)
+						raw_val = INT32_MAX;
+					else
+						raw_val = 0;
+				} else {
+					if (gd_ss_type_is_struct_or_iface(ft1, ft2) && raw_val == 0)
+						raw_val = -1;
+					if ((eff_t == AIN_ARRAY || eff_t == AIN_REF_ARRAY) && raw_val > 0
+							&& (uint32_t)raw_val < parsed.nr_arrays) {
+						const struct ain_type *arr_t = mt;
+						while (arr_t->data == AIN_WRAP && arr_t->array_type)
+							arr_t = arr_t->array_type;
+						if (arr_t->array_type)
+							arr_repaired_elem_type[raw_val] = gd_ss_compute_array_elem_type(arr_t->array_type);
+					}
+				}
+				b.objs[id].val_idxs[m] = gd_ss_builder_add_val(&b, raw_val);
+			}
+		} else {
+			uint32_t nf = old_obj->nr_vals;
+			b.objs[id].struct_def = new_sd;
+			b.objs[id].nr_vals = nf;
+			b.objs[id].val_idxs = xcalloc(max(nf, 1u), sizeof(uint32_t));
+			for (uint32_t fi = 0; fi < nf; fi++) {
+				uint32_t v_idx = gd_read_u32_le(old_obj->val_idxs_le + fi * 4u);
+				int32_t raw_val = (v_idx < parsed.nr_vals)
+					? gd_read_i32_le(parsed.vals_le + v_idx * 4u) : 0;
+				if (fi < old_sd->nr_fields
+						&& gd_ss_type_is_struct_or_iface(old_sd->fields[fi].type1, old_sd->fields[fi].type2)
+						&& raw_val == 0) {
+					raw_val = -1;
+				}
+				b.objs[id].val_idxs[fi] = gd_ss_builder_add_val(&b, raw_val);
+			}
+		}
+	}
+
+	for (uint32_t ai = 0; ai < parsed.nr_arrays; ai++) {
+		gd_ss_barray_copy_from_parsed(&b.arrays[ai], &parsed.arrays[ai], arr_repaired_elem_type[ai]);
+	}
+
+	gd_ss_builder_set_comment(&b, (const uint8_t *)parsed.comment, parsed.comment_len, parsed.has_comment);
+
+	bool ok = gd_ss_builder_write_file(&b, dst_path, false);
+
+	free(arr_repaired_elem_type);
+	for (uint32_t si = 0; si < nr_defs; si++)
+		free(schema_old_fi[si]);
+	free(schema_old_fi);
+	free(new_schema_ids);
+	free(schema_snos);
+	gd_ss_builder_free(&b);
+	gd_ss_free_parsed(&parsed);
+	return ok;
+}
+
+bool savedata_copy_file_atomic(const char *src_path, const char *dst_path)
+{
 	FILE *in = file_open_utf8(src_path, "rb");
 	if (!in)
 		return false;
@@ -5722,4 +7323,224 @@ bool savedata_export_pc_file(const char *src_path, const char *dst_path)
 		return false;
 	}
 	return atomic_save_commit(out, dst_path, tmp_path, false);
+}
+
+bool savedata_export_pc_file_with_ain(const char *src_path, const char *dst_path, const char *ain_path)
+{
+	if (!src_path || !dst_path)
+		return false;
+
+	/* (b) Legacy X4SS container -> convert to Windows GD\x01\x01 SerializeStruct */
+	if (x4ss_is_container_file(src_path)) {
+		struct ain *ext_ain = NULL;
+		if (ain_path && ain_path[0]) {
+			int ain_err = 0;
+			ext_ain = ain_open(ain_path, &ain_err);
+		}
+		bool ok = x4ss_convert_to_gdss_file_with_ain(src_path, dst_path, ext_ain);
+		if (ext_ain)
+			ain_free(ext_ain);
+		return ok;
+	}
+
+	/* (a) Existing GD\x01\x01 SerializeStruct v9 -> repair null structs, multi-root objs[0], and .ain schemas */
+	uint8_t *gd_raw = NULL;
+	uint32_t gd_ulen = 0;
+	if (gd_ss_decompress_file(src_path, &gd_raw, &gd_ulen)) {
+		struct ain *ext_ain = NULL;
+		if (ain_path && ain_path[0]) {
+			int ain_err = 0;
+			ext_ain = ain_open(ain_path, &ain_err);
+		}
+		bool ok = gd_ss_repair_raw_with_ain(gd_raw, gd_ulen, dst_path, ext_ain);
+		if (ext_ain)
+			ain_free(ext_ain);
+		return ok;
+	}
+
+	/* Check GD\x01\x01 RSM resume saves & gsave files */
+	enum savefile_error sf_err = SAVEFILE_SUCCESS;
+	struct savefile *sf = savefile_read(src_path, &sf_err);
+	if (sf) {
+		/* (d) Encrypted RSM resume saves -> decrypt to plain zlib for AIN v6+ (or RSM v7+ without .ain) */
+		if (sf->len >= 8 && memcmp(sf->buf, "RSM\0", 4) == 0 && gd_read_i32_le(sf->buf + 4) != 1000) {
+			int32_t rsm_ver = gd_read_i32_le(sf->buf + 4);
+			if (sf->encrypted) {
+				bool should_decrypt = (rsm_ver >= 7);
+				if (ain_path && ain_path[0]) {
+					int ain_err = 0;
+					struct ain *ext_ain = ain_open(ain_path, &ain_err);
+					if (ext_ain) {
+						should_decrypt = AIN_VERSION_GTE(ext_ain, 6, 0);
+						ain_free(ext_ain);
+					}
+				}
+				if (should_decrypt) {
+					char *tmp_path = NULL;
+					FILE *out = atomic_save_open(dst_path, "wb", &tmp_path);
+					if (!out) {
+						savefile_free(sf);
+						return false;
+					}
+					struct savefile out_sf = {
+						.buf = sf->buf,
+						.len = sf->len,
+						.encrypted = false,
+						.compression_level = 1,
+					};
+					enum savefile_error werr = savefile_write(&out_sf, out);
+					savefile_free(sf);
+					if (werr != SAVEFILE_SUCCESS) {
+						atomic_save_abort(out, tmp_path);
+						return false;
+					}
+					return atomic_save_commit(out, dst_path, tmp_path, false);
+				}
+			}
+			savefile_free(sf);
+			return savedata_copy_file_atomic(src_path, dst_path);
+		}
+
+		/* (c) gsave with <src_path>.comment sidecar -> fold into gs->comments[0] (gsave v8)
+		 *     only when the gsave does not already have a non-empty embedded comment. */
+		char *cpath = make_comment_sidecar_path(src_path);
+		if (file_exists(cpath)) {
+			struct gsave *gs = xcalloc(1, sizeof(struct gsave));
+			if (gsave_parse(sf->buf, sf->len, gs) == SAVEFILE_SUCCESS) {
+				bool has_embedded_comment = (gs->nr_comments > 0 && gs->comments
+						&& gs->comments[0] && gs->comments[0]->size > 0
+						&& gs->comments[0]->text[0] != '\0');
+				if (!has_embedded_comment) {
+					size_t clen = 0;
+					uint8_t *cdata = file_read(cpath, &clen);
+					free(cpath);
+					if (cdata && gsave_upgrade_and_set_comment(gs, (const char *)cdata, clen)) {
+						free(cdata);
+						char *tmp_path = NULL;
+						FILE *out = atomic_save_open(dst_path, "wb", &tmp_path);
+						if (!out) {
+							gsave_free(gs);
+							savefile_free(sf);
+							return false;
+						}
+						bool encrypt = (gs->version <= 5) ? sf->encrypted : false;
+						int comp_level = (gs->version >= 7) ? 1 : 9;
+						enum savefile_error werr = gsave_write(gs, out, encrypt, comp_level);
+						gsave_free(gs);
+						savefile_free(sf);
+						if (werr != SAVEFILE_SUCCESS) {
+							atomic_save_abort(out, tmp_path);
+							return false;
+						}
+						return atomic_save_commit(out, dst_path, tmp_path, false);
+					}
+					free(cdata);
+					gsave_free(gs);
+					savefile_free(sf);
+					return savedata_copy_file_atomic(src_path, dst_path);
+				}
+			}
+			gsave_free(gs);
+		}
+		free(cpath);
+		savefile_free(sf);
+	}
+
+	/* (e) All other files (PSR\0, CSD\0, QNT, MsgSkip.asd, plain gsave, unencrypted RSM, etc.) */
+	return savedata_copy_file_atomic(src_path, dst_path);
+}
+
+/* Self-contained .ain-free / utfsjis-free / savefile-free PC export path (used by Switch Hub). */
+bool savedata_export_pc_file(const char *src_path, const char *dst_path)
+{
+	if (!src_path || !dst_path)
+		return false;
+	if (x4ss_is_container_file(src_path))
+		return x4ss_convert_to_gdss_file(src_path, dst_path);
+	uint8_t *gd_raw = NULL;
+	uint32_t gd_ulen = 0;
+	if (gd_ss_decompress_file(src_path, &gd_raw, &gd_ulen))
+		return gd_ss_repair_raw_nulls(gd_raw, gd_ulen, dst_path);
+	return savedata_copy_file_atomic(src_path, dst_path);
+}
+
+static bool buf_contains_bytes(const uint8_t *haystack, size_t hlen, const uint8_t *needle, size_t nlen)
+{
+	if (!haystack || !needle || nlen == 0 || hlen < nlen)
+		return false;
+	for (size_t i = 0; i <= hlen - nlen; i++) {
+		if (haystack[i] == needle[0] && memcmp(haystack + i, needle, nlen) == 0)
+			return true;
+	}
+	return false;
+}
+
+bool savedata_file_has_xsystem4_only_state(const char *src_path)
+{
+	if (!src_path)
+		return false;
+	enum savefile_error err = SAVEFILE_SUCCESS;
+	struct savefile *sf = savefile_read(src_path, &err);
+	if (!sf)
+		return false;
+	if (sf->len < 8 || memcmp(sf->buf, "RSM\0", 4) != 0) {
+		savefile_free(sf);
+		return false;
+	}
+	int32_t rsm_ver = gd_read_i32_le(sf->buf + 4);
+	if (rsm_ver == 1000) {
+		savefile_free(sf);
+		return false;
+	}
+
+	bool has_x4_only = false;
+	struct rsave *rs = xcalloc(1, sizeof(struct rsave));
+	enum savefile_error perr = rsave_parse(sf->buf, sf->len, RSAVE_READ_ALL, rs);
+	if (perr == SAVEFILE_SUCCESS) {
+		if (!rs->comments_only) {
+			for (int32_t i = 0; i < rs->nr_heap_objs; i++) {
+				enum rsave_heap_tag *tag = rs->heap[i];
+				if (!tag || *tag != RSAVE_ARRAY)
+					continue;
+				const struct rsave_heap_array *a = rs->heap[i];
+				if (a->data_type != AIN_INT && a->data_type != AIN_ARRAY_INT && a->data_type != AIN_ARRAY)
+					continue;
+				/* PartsEngine.Save writes iarray header "XPE\0" as 4 int32 elements */
+				if (a->nr_slots >= 4
+						&& a->slots[0] == 'X' && a->slots[1] == 'P'
+						&& a->slots[2] == 'E' && a->slots[3] == 0) {
+					has_x4_only = true;
+					break;
+				}
+				/* PartsEngine.SaveParts writes iarray header "XPP2\0" as 5 int32 elements */
+				if (a->nr_slots >= 5
+						&& a->slots[0] == 'X' && a->slots[1] == 'P'
+						&& a->slots[2] == 'P' && a->slots[3] == '2' && a->slots[4] == 0) {
+					has_x4_only = true;
+					break;
+				}
+				/* Packed 4-byte int32 magic ("XPE\0" = 0x00455058, "XPP2" = 0x32505058) */
+				if (a->nr_slots >= 1
+						&& (a->slots[0] == 0x00455058 || a->slots[0] == 0x32505058)) {
+					has_x4_only = true;
+					break;
+				}
+			}
+		}
+	} else if (perr == SAVEFILE_UNSUPPORTED_FORMAT && rsm_ver >= 1 && rsm_ver <= 64) {
+		static const uint8_t xpe_iarray[16] = {
+			'X', 0, 0, 0,  'P', 0, 0, 0,  'E', 0, 0, 0,  0, 0, 0, 0
+		};
+		static const uint8_t xpp2_iarray[20] = {
+			'X', 0, 0, 0,  'P', 0, 0, 0,  'P', 0, 0, 0,  '2', 0, 0, 0,  0, 0, 0, 0
+		};
+		if (buf_contains_bytes(sf->buf, sf->len, xpe_iarray, sizeof(xpe_iarray))
+				|| buf_contains_bytes(sf->buf, sf->len, xpp2_iarray, sizeof(xpp2_iarray))) {
+			has_x4_only = true;
+		}
+	}
+
+	rsave_free(rs);
+	savefile_free(sf);
+	return has_x4_only;
 }

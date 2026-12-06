@@ -31,7 +31,7 @@
 #include "sprite.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 34
+#define CURRENT_SAVE_VERSION 37
 #define MIN_SINGLE_PART_SAVE_VERSION 32
 
 static struct parts_context *back_scene;
@@ -157,7 +157,13 @@ static void load_parts_animation(struct iarray_reader *r, struct parts *parts,
 	}
 
 	anim->elapsed = iarray_read(r);
-	anim->current_frame = iarray_read(r);
+	unsigned frame = (unsigned)iarray_read(r);
+	if (anim->frames && anim->nr_frames > 0) {
+		anim->current_frame = frame < anim->nr_frames ? frame : 0;
+		anim->common.texture = anim->frames[anim->current_frame];
+	} else {
+		anim->current_frame = 0;
+	}
 }
 
 static void save_parts_numeral(struct iarray_writer *w, struct parts_numeral *num)
@@ -189,7 +195,8 @@ static void load_parts_numeral(struct iarray_reader *r, struct parts *parts,
 		num->full_pitch = iarray_read(r);
 		num->show_padding = iarray_read(r);
 		iarray_read_text_style(r, &num->ts);
-		free_string(num->cg_name);
+		if (num->cg_name)
+			free_string(num->cg_name);
 		num->cg_name = iarray_read_string(r);
 	} else if (num->font_no >= 0 && num->font_no < parts_nr_numeral_fonts) {
 		num->show_type = parts_numeral_fonts[num->font_no].type == PARTS_NUMERAL_FONT_COMBINED;
@@ -206,6 +213,22 @@ static void load_parts_numeral(struct iarray_reader *r, struct parts *parts,
 		}
 		if (num->font_no < 0)
 			r->error = 1;
+	}
+	if (!r->error && version >= 16 && version < 35 && num->show_type != 2
+			&& num->cg_name && num->cg_name->size > 0) {
+		if (num->show_type == 1 && num->font_no >= 0 && num->font_no < parts_nr_numeral_fonts) {
+			int w[12];
+			memcpy(w, parts_numeral_fonts[num->font_no].width, sizeof(w));
+			int resolved = parts_load_numeral_font_combined_by_name(num->cg_name, w);
+			if (resolved >= 0)
+				num->font_no = resolved;
+		} else if (num->show_type == 0 && (num->font_no < 0
+				|| (num->font_no < parts_nr_numeral_fonts
+					&& parts_numeral_fonts[num->font_no].type == PARTS_NUMERAL_FONT_SEPARATE2))) {
+			int resolved = parts_load_numeral_font_separate_string(num->cg_name);
+			if (resolved >= 0)
+				num->font_no = resolved;
+		}
 	}
 	if (num->have_num && !r->error)
 		parts_numeral_set_number(parts, num, num->num);
@@ -1177,6 +1200,8 @@ static void save_parts_motion(struct iarray_writer *w, struct parts_motion *moti
 	case PARTS_MOTION_VIBRATION_SIZE:
 		iarray_write(w, motion->begin.x);
 		iarray_write(w, motion->begin.y);
+		iarray_write(w, motion->end.x);
+		iarray_write(w, motion->end.y);
 		break;
 	case PARTS_MOTION_ADD_COLOR:
 	case PARTS_MOTION_MUL_COLOR:
@@ -1185,13 +1210,15 @@ static void save_parts_motion(struct iarray_writer *w, struct parts_motion *moti
 		break;
 	case PARTS_MOTION_CG_NAME:
 		iarray_write_string_or_null(w, motion->cg_name);
+		iarray_write(w, motion->begin.i);
+		iarray_write(w, motion->end.i);
 		break;
 	}
 	iarray_write(w, motion->begin_time);
 	iarray_write(w, motion->end_time);
 }
 
-static struct parts_motion *load_parts_motion(struct iarray_reader *r)
+static struct parts_motion *load_parts_motion(struct iarray_reader *r, int version)
 {
 	struct parts_motion *motion = xcalloc(1, sizeof(struct parts_motion));
 	motion->type = iarray_read(r);
@@ -1221,6 +1248,10 @@ static struct parts_motion *load_parts_motion(struct iarray_reader *r)
 	case PARTS_MOTION_VIBRATION_SIZE:
 		motion->begin.x = iarray_read(r);
 		motion->begin.y = iarray_read(r);
+		if (version >= 37) {
+			motion->end.x = iarray_read(r);
+			motion->end.y = iarray_read(r);
+		}
 		break;
 	case PARTS_MOTION_ADD_COLOR:
 	case PARTS_MOTION_MUL_COLOR:
@@ -1229,6 +1260,10 @@ static struct parts_motion *load_parts_motion(struct iarray_reader *r)
 		break;
 	case PARTS_MOTION_CG_NAME:
 		motion->cg_name = iarray_read_string_or_null(r);
+		if (version >= 37) {
+			motion->begin.i = iarray_read(r);
+			motion->end.i = iarray_read(r);
+		}
 		break;
 	}
 	motion->begin_time = iarray_read(r);
@@ -1431,6 +1466,9 @@ static void save_parts(struct iarray_writer *w, struct parts *parts)
 	iarray_write(w, parts->reverse_tb);
 	iarray_write(w, parts->text_box_read_only);
 	iarray_write(w, parts->text_box_max_length);
+#if CURRENT_SAVE_VERSION >= 36
+	iarray_write(w, parts->message_window_effect_link);
+#endif
 	motion_count_pos = iarray_writer_pos(w);
 	iarray_write(w, 0); // size of motion list
 
@@ -1592,9 +1630,10 @@ static void load_parts(struct iarray_reader *r, int version, int target_no,
 	parts->reverse_tb = version >= 32 ? !!iarray_read(r) : false;
 	parts->text_box_read_only = version >= 33 ? !!iarray_read(r) : false;
 	parts->text_box_max_length = version >= 33 ? iarray_read(r) : 0;
+	parts->message_window_effect_link = version >= 36 ? !!iarray_read(r) : false;
 	int motion_count = iarray_read(r);
 	for (int i = 0; i < motion_count; i++) {
-		struct parts_motion *motion = load_parts_motion(r);
+		struct parts_motion *motion = load_parts_motion(r, version);
 		parts_add_motion(parts, motion);
 	}
 
@@ -1631,11 +1670,12 @@ static bool save_part_fonts(struct iarray_writer *w, struct parts *parts)
 		iarray_write(w, font->type);
 		iarray_write(w, font->cg_no);
 		for (int j = 0; j < 12; j++) iarray_write(w, font->width[j]);
+		iarray_write_string_or_null(w, font->cg_name);
 	}
 	return true;
 }
 
-static bool load_part_fonts(struct iarray_reader *r, struct numeral_font_map *fonts)
+static bool load_part_fonts(struct iarray_reader *r, int version, struct numeral_font_map *fonts)
 {
 	for (int i = 0; i < PARTS_SAVED_FONTS; i++)
 		fonts[i] = (struct numeral_font_map){-1, -1};
@@ -1648,14 +1688,37 @@ static bool load_part_fonts(struct iarray_reader *r, struct numeral_font_map *fo
 		font.type = iarray_read(r);
 		font.cg_no = iarray_read(r);
 		for (int j = 0; j < 12; j++) font.width[j] = iarray_read(r);
-		if (r->error || fonts[i].source < 0 || font.type > PARTS_NUMERAL_FONT_SEPARATE2)
+		font.cg_name = version >= 35 ? iarray_read_string_or_null(r) : NULL;
+		if (r->error || fonts[i].source < 0 || (unsigned)font.type > PARTS_NUMERAL_FONT_SEPARATE2) {
+			if (font.cg_name) free_string(font.cg_name);
 			return false;
-		for (int j = 0; j < i; j++)
-			if (fonts[j].source == fonts[i].source) return false;
+		}
+		for (int j = 0; j < i; j++) {
+			if (fonts[j].source == fonts[i].source) {
+				if (font.cg_name) free_string(font.cg_name);
+				return false;
+			}
+		}
 		for (int j = 0; j < parts_nr_numeral_fonts; j++) {
 			struct parts_numeral_font *existing = &parts_numeral_fonts[j];
-			if (font.type == existing->type && font.cg_no == existing->cg_no
-					&& !memcmp(font.width, existing->width, sizeof(font.width))) {
+			const char *fn = (font.cg_name && font.cg_name->size > 0) ? font.cg_name->text : "";
+			const char *en = (existing->cg_name && existing->cg_name->size > 0) ? existing->cg_name->text : "";
+			if (font.type != existing->type || strcmp(fn, en) != 0)
+				continue;
+			bool match = false;
+			if (fn[0] != '\0') {
+				if (font.type == PARTS_NUMERAL_FONT_SEPARATE2)
+					match = true;
+				else if (font.type == PARTS_NUMERAL_FONT_COMBINED)
+					match = !memcmp(font.width, existing->width, sizeof(font.width));
+				else
+					match = font.cg_no == existing->cg_no
+						&& !memcmp(font.width, existing->width, sizeof(font.width));
+			} else {
+				match = font.cg_no == existing->cg_no
+					&& !memcmp(font.width, existing->width, sizeof(font.width));
+			}
+			if (match) {
 				fonts[i].target = j;
 				break;
 			}
@@ -1667,6 +1730,8 @@ static bool load_part_fonts(struct iarray_reader *r, struct numeral_font_map *fo
 			parts_numeral_font_init(&parts_numeral_fonts[n]);
 			parts_nr_numeral_fonts++;
 			fonts[i].target = n;
+		} else if (font.cg_name) {
+			free_string(font.cg_name);
 		}
 	}
 	return !r->error;
@@ -1677,6 +1742,7 @@ bool PE_SaveParts(int parts_no, struct page **buffer)
 	struct parts *parts = parts_try_get(parts_no);
 	if (!parts || !buffer)
 		return false;
+	parts_cg_async_flush_part(parts_no);
 	PE_UpdateComponent(0);
 	struct iarray_writer w;
 	iarray_init_writer(&w, "XPP2");
@@ -1720,7 +1786,7 @@ bool PE_LoadParts(int parts_no, struct page **buffer)
 			|| size != (*buffer)->nr_vars)
 		return false;
 	struct numeral_font_map fonts[PARTS_SAVED_FONTS];
-	if (!load_part_fonts(&r, fonts))
+	if (!load_part_fonts(&r, version, fonts))
 		return false;
 	parts_release(parts_no);
 	load_parts(&r, version, parts_no, fonts);
@@ -1748,23 +1814,30 @@ static void save_numeral_fonts(struct iarray_writer *w)
 		struct parts_numeral_font *font = &parts_numeral_fonts[i];
 		iarray_write(w, font->type);
 		iarray_write(w, font->cg_no);
-		for (int i = 0; i < 12; i++) {
-			iarray_write(w, font->width[i]);
+		for (int j = 0; j < 12; j++) {
+			iarray_write(w, font->width[j]);
 		}
+		iarray_write_string_or_null(w, font->cg_name);
 	}
 }
 
-static void load_numeral_fonts(struct iarray_reader *r)
+static void load_numeral_fonts(struct iarray_reader *r, int version)
 {
 	parts_nr_numeral_fonts = iarray_read(r);
+	if (parts_nr_numeral_fonts <= 0) {
+		parts_nr_numeral_fonts = 0;
+		parts_numeral_fonts = NULL;
+		return;
+	}
 	parts_numeral_fonts = xcalloc(parts_nr_numeral_fonts, sizeof(struct parts_numeral_font));
 	for (int i = 0; i < parts_nr_numeral_fonts; i++) {
 		struct parts_numeral_font *font = &parts_numeral_fonts[i];
 		font->type = iarray_read(r);
 		font->cg_no = iarray_read(r);
-		for (int i = 0; i < 12; i++) {
-			font->width[i] = iarray_read(r);
+		for (int j = 0; j < 12; j++) {
+			font->width[j] = iarray_read(r);
 		}
+		font->cg_name = version >= 35 ? iarray_read_string_or_null(r) : NULL;
 		parts_numeral_font_init(font);
 	}
 }
@@ -1787,6 +1860,8 @@ static bool parts_has_3dlayer(const struct parts *parts)
 
 static bool parts_engine_save(struct page **buffer, bool save_hidden, bool backscene)
 {
+	// wait for any pending async CG loads before serializing parts
+	parts_cg_async_flush_all();
 	// get parts into clean state first
 	PE_UpdateComponent(0);
 
@@ -1852,6 +1927,8 @@ bool PE_SaveBackScene(struct page **buffer)
 	return parts_engine_save(buffer, true, true);
 }
 
+#include "save_native.inc"
+
 bool PE_Load(struct page **buffer)
 {
 	if (!(*buffer)) {
@@ -1861,6 +1938,8 @@ bool PE_Load(struct page **buffer)
 
 	struct iarray_reader r;
 	if (!iarray_init_reader(&r, *buffer, "XPE")) {
+		if (load_native_parts_scene(*buffer))
+			return true;
 		WARNING("unrecognized savedata magic");
 		return false;
 	}
@@ -1875,7 +1954,7 @@ bool PE_Load(struct page **buffer)
 	parts_release_all();
 
 	if (version > 1)
-		load_numeral_fonts(&r);
+		load_numeral_fonts(&r, version);
 
 	if (version > 3 || (version == 3 && parts_multi_controller)) {
 		ctrl_stack.active = iarray_read(&r);
@@ -1915,6 +1994,10 @@ bool PE_Load(struct page **buffer)
 			parts->parent = parent;
 			if (parent) TAILQ_INSERT_TAIL(&parent->children, parts, child_list_entry);
 			parts->pending_parent = -1;
+		}
+		parts_render_gen++;
+		PARTS_LIST_FOREACH(parts) {
+			parts_world_matrix(parts, parts->committed_matrix);
 		}
 	}
 
@@ -2008,6 +2091,7 @@ void PE_SetFontColorForBackScene(int no, int r, int g, int b, possibly_unused in
 	struct parts *parts = parts_try_get(no);
 	// Sys43 applies this API only to message windows, always using state 1.
 	if (parts && parts->message_box) {
+		parts->message_box->use_read_color = false;
 		parts->message_box->label.text.ts.color = (SDL_Color){r, g, b, 255};
 		parts_message_window_rebuild_text(parts);
 		scene_dirty();

@@ -401,6 +401,41 @@ void sprite_init_color(struct sact_sprite *sp, int w, int h, int r, int g, int b
 	sprite_dirty(sp);
 }
 
+void sprite_init_copy(struct sact_sprite *dst, struct sact_sprite *src)
+{
+	if (!dst || !src || dst == src)
+		return;
+	struct texture *src_tex = sprite_get_texture(src);
+	SDL_Color c = { 0, 0, 0, src->sp.has_alpha ? 0 : 255 };
+	sprite_bind_plugin(dst, NULL);
+	gfx_delete_texture(&dst->texture);
+	if (src->rect.w > 0 && src->rect.h > 0) {
+		if (src->sp.has_alpha)
+			gfx_init_texture_rgba(&dst->texture, src->rect.w, src->rect.h, c);
+		else
+			gfx_init_texture_rgb(&dst->texture, src->rect.w, src->rect.h, c);
+		if (src_tex && src_tex->handle) {
+			gfx_copy(&dst->texture, 0, 0, src_tex, 0, 0, src->rect.w, src->rect.h);
+			if (src->sp.has_alpha)
+				gfx_copy_amap(&dst->texture, 0, 0, src_tex, 0, 0, src->rect.w, src->rect.h);
+		}
+	}
+	dst->color = src->color;
+	dst->blend_rate = src->blend_rate;
+	dst->multiply_color = src->multiply_color;
+	dst->add_color = src->add_color;
+	dst->draw_method = src->draw_method;
+	dst->rect.w = src->rect.w;
+	dst->rect.h = src->rect.h;
+	dst->surface_area = src->surface_area;
+	dst->cg_no = src->cg_no;
+	dst->sp.has_pixel = src->sp.has_pixel;
+	dst->sp.has_alpha = src->sp.has_alpha;
+	dst->sp.render = sprite_render;
+	dst->sp.to_json = _sprite_to_json;
+	sprite_text_copy(dst, src);
+}
+
 void sprite_init_custom(struct sact_sprite *sp)
 {
 	sp->sp.render = sprite_render;
@@ -553,11 +588,33 @@ bool sprite_is_point_in_rect(struct sact_sprite *sp, int x, int y)
 bool sprite_is_point_in(struct sact_sprite *sp, int x, int y)
 {
 	if (!sprite_is_point_in_rect(sp, x, y))
-		return 0;
+		return false;
+
+	struct texture *t = sprite_get_texture(sp);
+	if (!t || !t->handle)
+		return false;
+
+	int lx = x - sp->rect.x;
+	int ly = y - sp->rect.y;
+	if (lx < 0 || ly < 0 || lx >= TEX_LW(t) || ly >= TEX_LH(t))
+		return false;
+
+	if (sp->hit_cache.valid &&
+	    sp->hit_cache.handle == t->handle &&
+	    sp->hit_cache.ctx_gen == t->ctx_gen &&
+	    sp->hit_cache.x == lx &&
+	    sp->hit_cache.y == ly) {
+		return !!sp->hit_cache.alpha;
+	}
 
 	// check alpha
-	struct texture *t = sprite_get_texture(sp);
-	SDL_Color c = gfx_get_pixel(t, x - sp->rect.x, y - sp->rect.y);
+	SDL_Color c = gfx_get_pixel(t, lx, ly);
+	sp->hit_cache.handle = t->handle;
+	sp->hit_cache.ctx_gen = t->ctx_gen;
+	sp->hit_cache.x = lx;
+	sp->hit_cache.y = ly;
+	sp->hit_cache.alpha = c.a;
+	sp->hit_cache.valid = true;
 	return !!c.a;
 }
 

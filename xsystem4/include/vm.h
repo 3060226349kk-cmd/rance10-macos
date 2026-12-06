@@ -113,10 +113,19 @@ int vm_copy_page(int source);
 int vm_capture_environment(int function);
 union vm_value vm_copy(union vm_value v, enum ain_data_type type);
 
+#define VM_GAME_SPEED_MIN_PCT     50
+#define VM_GAME_SPEED_MAX_PCT     500
+#define VM_GAME_SPEED_DEFAULT_PCT 100
+
 int vm_execute_ain(struct ain *program);
 void vm_call(int fno, int struct_page);
+void vm_call_method_1(int fno, int struct_page, int value);
+uint64_t vm_time64(void);
 int vm_time(void);
 void vm_sleep(int ms);
+int vm_scale_sleep_ms(int ms);
+int vm_set_game_speed_percent(int pct);
+int vm_get_game_speed_percent(void);
 
 void hll_call(int libno, int fno);
 bool library_exists(int libno);
@@ -142,6 +151,11 @@ void vm_get_last_hll_call(const char **lib_name, const char **func_name);
 _Noreturn void _vm_error(const char *fmt, ...);
 _Noreturn void vm_exit(int code);
 _Noreturn void vm_reset(void);
+void vm_request_reset(void);
+bool vm_reset_requested(void);
+void vm_delegate_on_remove(struct page *page, int index);
+void vm_delegate_reset_call_stack(void);
+void vm_delegate_record_resumed_frame(int32_t call_depth, uint32_t dg_ip, int callee_fno, int callee_obj);
 
 extern bool vm_reset_once;
 

@@ -16,13 +16,20 @@
 
 #include <errno.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <SDL.h>
 
 #include "system4/string.h"
+#include "system4/utfsjis.h"
 
 #include "hll.h"
+#include "input.h"
 #include "vm/page.h"
+#include "xsystem4.h"
+#ifdef ALICEHUB_MACOS
+#include "EnginePlatformMac.h"
+#endif
 
 HLL_QUIET_UNIMPLEMENTED( , void, vmSystem, Init, void *imainsystem);
 
@@ -61,7 +68,28 @@ static void vmSystem_Shutdown(void)
 
 static int vmSystem_OpenWeb(struct string *url)
 {
+	if (!url || !url->text[0])
+		return 0;
+#ifdef ALICEHUB_MACOS
+	if (alicehub_macos_is_headless()) {
+		WARNING("HEADLESS: suppressed vmSystem.OpenWeb(%s)", display_sjis0(url->text));
+		return 1;
+	}
+	if (!strstr(url->text, "://") && strncasecmp(url->text, "mailto:", 7) != 0) {
+		char *p = gamedir_path_icase(url->text);
+		if (!p)
+			p = gamedir_path(url->text);
+		alicehub_macos_open_manual(p);
+		free(p);
+		key_clear_flag(false);
+		return 1;
+	}
+	int rc = SDL_OpenURL(url->text);
+	key_clear_flag(false);
+	return rc == 0;
+#else
 	return SDL_OpenURL(url->text) == 0;
+#endif
 }
 
 HLL_WARN_UNIMPLEMENTED(0, int, vmSystem, AddURLMenu, struct string *title, struct string *url);

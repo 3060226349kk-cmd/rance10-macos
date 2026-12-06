@@ -223,6 +223,13 @@ static void audio_callback(possibly_unused void *data, Uint8 *stream, int len)
 		prctl(PR_SET_TIMERSLACK, 50000UL, 0, 0, 0);
 	}
 #endif
+#ifdef __SWITCH__
+	static _Thread_local bool s_switch_audio_prio_set = false;
+	if (!s_switch_audio_prio_set) {
+		s_switch_audio_prio_set = true;
+		SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+	}
+#endif
 	sts_mixer_mix_audio(&master->mixer, stream, len / (sizeof(float) * 2));
 	if (master->muted) {
 		memset(stream, 0, len);
@@ -329,12 +336,14 @@ static int cb_read_frames(struct channel *ch, float *out, sf_count_t frame_count
 			if (looping && ch->frame + (uint64_t)frame_count >= ch->loop_end) {
 				sf_count_t to_read = (sf_count_t)(ch->loop_end - ch->frame);
 				sf_count_t n = to_read > 0 ? sf_readf_float(ch->file, out, to_read) : 0;
+				if (n < 0)
+					n = 0;
 				*num_read += (uint_least32_t)n;
 				ch->frame += (uint_least32_t)n;
 				out += n * ch->info.channels;
 				frame_count -= n;
 				if (n < to_read) {
-					if (n == 0 && !cb_loop(ch))
+					if (n == 0 && !(ch->frame > ch->loop_start && cb_loop(ch)))
 						return STS_STREAM_COMPLETE;
 					continue;
 				}
@@ -345,6 +354,8 @@ static int cb_read_frames(struct channel *ch, float *out, sf_count_t frame_count
 		}
 
 		sf_count_t n = sf_readf_float(ch->file, out, frame_count);
+		if (n < 0)
+			n = 0;
 		*num_read += (uint_least32_t)n;
 		ch->frame += (uint_least32_t)n;
 		out += n * ch->info.channels;
@@ -471,6 +482,15 @@ int channel_play(struct channel *ch)
 		audio_unlock();
 		return 1;
 	}
+	if (!audio_clock_available()) {
+		if (ch->fade.pending) {
+			ch->fade.pending = false;
+			ch->fade.fading = false;
+			ch->volume = ch->fade.end_volume * 100.0f;
+		}
+		audio_unlock();
+		return 0;
+	}
 	ch->stream.sample.length = CHUNK_SIZE * 2;
 	memset(ch->data, 0, sizeof(ch->data));
 	ch->voice = sts_mixer_play_stream(&mixers[ch->mixer_no].mixer, &ch->stream, (float)ch->volume / 100.0f);
@@ -493,7 +513,7 @@ int channel_play(struct channel *ch)
 	return 1;
 }
 
-int channel_stop(struct channel *ch)
+static int channel_stop_ex(struct channel *ch, bool rewind)
 {
 	if (!ch)
 		return 0;
@@ -505,12 +525,18 @@ int channel_stop(struct channel *ch)
 		audio_unlock();
 		return 1;
 	}
-	cb_seek(ch, 0);
 	if (nr_mixers > 0 && ch->mixer_no >= 0 && ch->mixer_no < nr_mixers)
 		sts_mixer_stop_voice(&mixers[ch->mixer_no].mixer, ch->voice);
 	ch->voice = -1;
 	audio_unlock();
+	if (rewind)
+		cb_seek(ch, 0);
 	return 1;
+}
+
+int channel_stop(struct channel *ch)
+{
+	return channel_stop_ex(ch, true);
 }
 
 int channel_is_playing(struct channel *ch)
@@ -534,7 +560,9 @@ int channel_get_loop_count(struct channel *ch)
 int channel_set_loop_start_pos(struct channel *ch, int pos)
 {
 	audio_lock();
-	ch->loop_start = max(0, pos);
+	sf_count_t max_pos = max((sf_count_t)0, ch->info.frames);
+	sf_count_t clamped = min(max_pos, max((sf_count_t)0, (sf_count_t)pos));
+	ch->loop_start = (uint_least32_t)clamped;
 	audio_unlock();
 	return 1;
 }
@@ -542,7 +570,9 @@ int channel_set_loop_start_pos(struct channel *ch, int pos)
 int channel_set_loop_end_pos(struct channel *ch, int pos)
 {
 	audio_lock();
-	ch->loop_end = max(0, pos);
+	sf_count_t max_pos = max((sf_count_t)0, ch->info.frames);
+	sf_count_t clamped = min(max_pos, max((sf_count_t)0, (sf_count_t)pos));
+	ch->loop_end = (uint_least32_t)clamped;
 	audio_unlock();
 	return 1;
 }
@@ -839,9 +869,9 @@ struct channel *channel_open_archive_data(struct archive_data *dfile,
 	ch->file = sf_open_virtual(&channel_vio, SFM_READ, &ch->info, ch);
 
 	if (!init_channel(ch)) {
-		archive_free_data(dfile);
 		if (ch->file)
 			sf_close(ch->file);
+		archive_free_data(dfile);
 		free(ch);
 		return NULL;
 	}
@@ -890,7 +920,7 @@ struct channel *channel_open_file(const char *path)
 
 void channel_close(struct channel *ch)
 {
-	channel_stop(ch);
+	channel_stop_ex(ch, false);
 	sf_close(ch->file);
 	if (ch->dfile)
 		archive_free_data(ch->dfile);
@@ -935,21 +965,37 @@ static void open_default_audio_device(void)
 }
 
 #ifdef ALICEHUB_IOS
+static atomic_uint_least64_t last_auto_retry_ms;
+
 static void update_audio_device(void)
 {
 	if (atomic_exchange(&remove_device, false) && audio_device) {
 		SDL_AudioDeviceID dev = atomic_exchange(&audio_device, 0);
 		SDL_CloseAudioDevice(dev);
 	}
-	if (!atomic_exchange(&retry_device, false))
+	if (atomic_load(&output_paused))
 		return;
+	bool explicit_retry = atomic_exchange(&retry_device, false);
+	Uint64 now = SDL_GetTicks64();
 	Uint64 callback_time = atomic_load(&last_callback);
-	if (audio_device && SDL_GetTicks64() - callback_time > 500) {
-		SDL_AudioDeviceID dev = atomic_exchange(&audio_device, 0);
-		SDL_CloseAudioDevice(dev);
+	bool stalled = audio_device && now > callback_time &&
+		now - callback_time > (explicit_retry ? 500 : 1200);
+	if (!audio_device || stalled) {
+		Uint64 last_retry = atomic_load(&last_auto_retry_ms);
+		if (!explicit_retry && last_retry &&
+				now >= last_retry && now - last_retry < 750)
+			return;
+		atomic_store(&last_auto_retry_ms, now);
+		if (stalled) {
+			SDL_AudioDeviceID dev = atomic_exchange(&audio_device, 0);
+			if (dev)
+				SDL_CloseAudioDevice(dev);
+		}
+		if (!audio_device) {
+			atomic_store(&last_callback, now);
+			open_default_audio_device();
+		}
 	}
-	if (!audio_device)
-		open_default_audio_device();
 }
 
 static void service_audio_device(void)
@@ -998,6 +1044,7 @@ bool mixer_fini(void)
 	nr_mixers = 0;
 	atomic_store(&retry_device, false);
 	atomic_store(&remove_device, false);
+	atomic_store(&last_auto_retry_ms, 0);
 	audio_metadata_reset();
 	if (!audio_device_thread) {
 		SDL_DestroyMutex(audio_mutex);
@@ -1018,6 +1065,12 @@ bool alicehub_ios_finish_audio_shutdown(void)
 	audio_mutex = NULL;
 	SDL_Quit();
 	return true;
+}
+#else
+void mixer_retry_audio_device(void)
+{
+	if (master && !audio_device && !app_backgrounded)
+		open_default_audio_device();
 }
 #endif
 
@@ -1095,7 +1148,7 @@ void mixer_init(void)
 		mixers[i].parent = node_parent;
 		node_parent->children = xrealloc_array(node_parent->children, node_parent->nr_children, node_parent->nr_children+1, sizeof(struct mixer*));
 		node_parent->children[node_parent->nr_children++] = &mixers[i];
-		if (!split_voice_mixers && !game_rance10 && !game_evenicle2 && !game_ixseal && !game_rance03 && !game_okusama && !game_haharanman && !game_night_remaster && !game_tsumamigui3_jun && !game_tsumamigui3_ntr && (!strcmp(mixers[i].name, "Voice") || !strcmp(mixers[i].name, SJIS_VOICE))) {
+		if (!split_voice_mixers && !game_rance10 && !game_dohnadohna && !game_evenicle2 && !game_ixseal && !game_rance03 && !game_okusama && !game_haharanman && !game_night_remaster && !game_tsumamigui3_jun && !game_tsumamigui3_ntr && !game_maman && (!strcmp(mixers[i].name, "Voice") || !strcmp(mixers[i].name, SJIS_VOICE))) {
 			parent = &mixers[i];
 		}
 	}
@@ -1144,6 +1197,7 @@ void mixer_init(void)
 	audio_clock_thread = SDL_CreateThread(audio_clock_main, "mixer-clock", NULL);
 	if (!audio_clock_thread)
 		ERROR("SDL_CreateThread(mixer-clock): %s", SDL_GetError());
+	atomic_store(&last_auto_retry_ms, 0);
 	atomic_store(&retry_device, true);
 	atomic_store(&audio_device_stopped, false);
 	audio_device_thread = SDL_CreateThread(audio_device_main, "mixer-device", NULL);
@@ -1240,11 +1294,38 @@ bool mixer_stream_set_volume(int voice, int volume)
 	return true;
 }
 
+bool mixer_stream_set_volume_stream(sts_mixer_stream_t *stream, int volume)
+{
+	if (!master || !stream)
+		return false;
+	float gain = clamp(0.0f, 1.0f, (float)volume / 100.0f);
+	bool updated = false;
+	audio_lock();
+	for (int i = 0; i < STS_MIXER_VOICES; i++) {
+		if (master->mixer.voices[i].state == STS_MIXER_VOICE_STREAMING &&
+		    master->mixer.voices[i].stream == stream) {
+			master->mixer.voices[i].gain = gain;
+			updated = true;
+		}
+	}
+	audio_unlock();
+	return updated;
+}
+
 void mixer_stream_stop(int voice)
 {
 	if (!master || voice < 0 || voice >= STS_MIXER_VOICES)
 		return;
 	audio_lock();
 	sts_mixer_stop_voice(&master->mixer, voice);
+	audio_unlock();
+}
+
+void mixer_stream_stop_stream(sts_mixer_stream_t *stream)
+{
+	if (!master || !stream)
+		return;
+	audio_lock();
+	sts_mixer_stop_stream(&master->mixer, stream);
 	audio_unlock();
 }

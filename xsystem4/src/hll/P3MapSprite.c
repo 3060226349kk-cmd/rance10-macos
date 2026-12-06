@@ -76,6 +76,7 @@ static void P3MapSprite_Delete(void)
 		gfx_delete_texture(&p3map.grid);
 	if (p3map.bg.handle)
 		gfx_delete_texture(&p3map.bg);
+	p3map.blend_rate = 0;
 }
 
 // Copies the map background and optionally blends the grid to a destination sprite.
@@ -87,9 +88,11 @@ static bool P3MapSprite_Copy(int dest_sprite, int src_x, int src_y, bool copy_sq
 	Texture *tx_dst = sprite_get_texture(dst);
 	int w = sprite_get_width(dst);
 	int h = sprite_get_height(dst);
-	gfx_copy(tx_dst, 0, 0, &p3map.bg, src_x, src_y, w, h);
-	if (copy_square)
+	if (p3map.bg.handle)
+		gfx_copy(tx_dst, 0, 0, &p3map.bg, src_x, src_y, w, h);
+	if (copy_square && p3map.grid.handle)
 		gfx_blend_amap_alpha(tx_dst, 0, 0, &p3map.grid, src_x, src_y, w, h, p3map.blend_rate);
+	sprite_dirty(dst);
 	return true;
 }
 
@@ -107,12 +110,16 @@ static bool P3MapSprite_CopyMatrix(int dest_sprite, int dest_x, int dest_y, int 
 	if (!dst)
 		return false;
 	Texture *tx_dst = sprite_get_texture(dst);
+	if (!p3map.grid.handle)
+		return false;
 	gfx_blend_amap(tx_dst, dest_x, dest_y, &p3map.grid, src_x, src_y, width, height);
 	gfx_copy_amap_max(tx_dst, dest_x, dest_y, &p3map.grid, src_x, src_y, width, height);
+	sprite_dirty(dst);
 	return true;
 }
 
 HLL_LIBRARY(P3MapSprite,
+	    HLL_EXPORT(_ModuleFini, P3MapSprite_Delete),
 	    HLL_EXPORT(Create, P3MapSprite_Create),
 	    HLL_EXPORT(Delete, P3MapSprite_Delete),
 	    HLL_EXPORT(Copy, P3MapSprite_Copy),

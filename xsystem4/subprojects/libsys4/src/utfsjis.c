@@ -25,6 +25,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 #include "system4.h"
 #include "system4/file.h"
@@ -59,10 +64,8 @@ static int gbk_lookup(uint8_t lead, uint8_t trail)
 static uint16_t unicode_to_gbk[65536];
 static uint16_t unicode_to_sjis_tbl[65536];
 
-static void ensure_unicode_to_gbk(void)
+static void init_unicode_to_gbk(void)
 {
-	if (unicode_to_gbk[0x4e00])
-		return;
 	for (int lead = 0x81; lead <= 0xfe; lead++) {
 		for (int trail = 0x40; trail <= 0xfe; trail++) {
 			int code = gbk_to_unicode[lead - 0x81][trail - 0x40];
@@ -76,10 +79,8 @@ static void ensure_unicode_to_gbk(void)
 	}
 }
 
-static void ensure_unicode_to_sjis(void)
+static void init_unicode_to_sjis(void)
 {
-	if (unicode_to_sjis_tbl[0x4e00])
-		return;
 	for (int b1 = 0x81; b1 <= 0xfc; b1++) {
 		if (b1 >= 0xa0 && b1 <= 0xdf)
 			continue;
@@ -90,6 +91,48 @@ static void ensure_unicode_to_sjis(void)
 		}
 	}
 }
+
+#ifdef _WIN32
+static INIT_ONCE unicode_to_gbk_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE unicode_to_sjis_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_unicode_to_gbk_win32(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+	(void)once; (void)param; (void)ctx;
+	init_unicode_to_gbk();
+	return TRUE;
+}
+
+static BOOL CALLBACK init_unicode_to_sjis_win32(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+	(void)once; (void)param; (void)ctx;
+	init_unicode_to_sjis();
+	return TRUE;
+}
+
+static void ensure_unicode_to_gbk(void)
+{
+	InitOnceExecuteOnce(&unicode_to_gbk_once, init_unicode_to_gbk_win32, NULL, NULL);
+}
+
+static void ensure_unicode_to_sjis(void)
+{
+	InitOnceExecuteOnce(&unicode_to_sjis_once, init_unicode_to_sjis_win32, NULL, NULL);
+}
+#else
+static pthread_once_t unicode_to_gbk_once = PTHREAD_ONCE_INIT;
+static pthread_once_t unicode_to_sjis_once = PTHREAD_ONCE_INIT;
+
+static void ensure_unicode_to_gbk(void)
+{
+	pthread_once(&unicode_to_gbk_once, init_unicode_to_gbk);
+}
+
+static void ensure_unicode_to_sjis(void)
+{
+	pthread_once(&unicode_to_sjis_once, init_unicode_to_sjis);
+}
+#endif
 
 #define MAI_WORD_TABLE_SIZE 65536
 #define MAI_NR_ROWS 128
@@ -1022,21 +1065,57 @@ bool sys4_bytes_look_utf8(const uint8_t *s, size_t len)
 {
 	if (len >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf)
 		return true;
-	bool multibyte = false;
+	bool has_3plus = false;
+	size_t two_byte_non_gb2312 = 0;
+	size_t two_byte_cyrillic_greek = 0;
+	size_t two_byte_latin_common = 0;
+	size_t ascii_alpha = 0;
 	for (size_t i = 0; i < len;) {
 		uint8_t b = s[i];
-		size_t n = b < 0x80 ? 1 : (b & 0xe0) == 0xc0 ? 2 : (b & 0xf0) == 0xe0 ? 3 : (b & 0xf8) == 0xf0 ? 4 : 0;
+		if (b < 0x80) {
+			if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z'))
+				ascii_alpha++;
+			i++;
+			continue;
+		}
+		size_t n = (b >= 0xc2 && b <= 0xdf) ? 2 : (b >= 0xe0 && b <= 0xef) ? 3 : (b >= 0xf0 && b <= 0xf4) ? 4 : 0;
 		if (!n || i + n > len)
 			return false;
 		for (size_t j = 1; j < n; j++) {
 			if ((s[i + j] & 0xc0) != 0x80)
 				return false;
 		}
-		if (n >= 3)
-			multibyte = true;
+		if (n == 3) {
+			if ((b == 0xe0 && s[i + 1] < 0xa0) || (b == 0xed && s[i + 1] >= 0xa0))
+				return false;
+			has_3plus = true;
+		} else if (n == 4) {
+			if ((b == 0xf0 && s[i + 1] < 0x90) || (b == 0xf4 && s[i + 1] > 0x8f))
+				return false;
+			has_3plus = true;
+		} else {
+			uint32_t cp = ((uint32_t)(b & 0x1f) << 6) | (uint32_t)(s[i + 1] & 0x3f);
+			if (s[i + 1] <= 0xa0 && ((cp >= 0x00c0 && cp <= 0x024f) || (cp >= 0x0370 && cp <= 0x04ff)))
+				two_byte_non_gb2312++;
+			if (cp >= 0x0370 && cp <= 0x04ff)
+				two_byte_cyrillic_greek++;
+			else if ((cp >= 0x00c0 && cp <= 0x00ff && cp != 0x00d7 && cp != 0x00f7)
+					|| (cp >= 0x0100 && cp <= 0x017f))
+				two_byte_latin_common++;
+		}
 		i += n;
 	}
-	return multibyte;
+	if (has_3plus)
+		return true;
+	if (two_byte_non_gb2312 > 0)
+		return true;
+	if (two_byte_cyrillic_greek >= 2)
+		return true;
+	if (two_byte_latin_common >= 2 && ascii_alpha >= 2)
+		return true;
+	if (two_byte_latin_common == 1 && ascii_alpha >= 2)
+		return true;
+	return false;
 }
 
 // Convert a character-index to a byte-index for a given SJIS string.
@@ -1196,12 +1275,16 @@ static char *cjk2utf_strict_buf_impl(const char *_src, size_t len, bool gbk, cha
 			if (b0 >= 0xa1 && b0 <= 0xdf) {
 				u = 0xff60 + (b0 - 0xa0);
 				src++;
-			} else if (b0 >= 0x81 && b0 != 0xa0 && ((b0 & 0xe0) == 0x80 || (b0 & 0xe0) == 0xe0) && src + 1 < end && src[1]) {
+			} else if (((b0 >= 0x81 && b0 <= 0x9f) || (b0 >= 0xe0 && b0 <= 0xfc)) && src + 1 < end && src[1]) {
 				uint8_t b1 = src[1];
 				size_t r = (size_t)(b0 - 0x80);
 				size_t c = (size_t)(b1 - 0x40);
-				if (b1 >= 0x40 && r < sizeof(s2u) / sizeof(s2u[0]) && c < sizeof(s2u_80) / sizeof(s2u_80[0]))
+				if (b1 >= 0x40 && b1 != 0x7f && b1 <= 0xfc &&
+				    r < sizeof(s2u) / sizeof(s2u[0]) && c < sizeof(s2u_80) / sizeof(s2u_80[0])) {
 					u = use_mai ? mai_s2u[r][c] : s2u[r][c];
+					if (!use_mai && u == 0x30fb && (b0 != 0x81 || b1 != 0x45))
+						u = 0;
+				}
 				src += 2;
 			}
 		} else {
@@ -1343,6 +1426,143 @@ static bool display_number_char(int u)
 		|| u == 0xff0b || u == 0xff0d || u == 0xff0e || u == 0xff0f || u == 0xff1a;
 }
 
+static bool sjis_kana_codepoint(int u)
+{
+	return (u >= 0x3041 && u <= 0x3096) || (u >= 0x30a1 && u <= 0x30fa);
+}
+
+static bool sjis_unambiguous_punct_pair(const uint8_t *s)
+{
+	if (s[0] != 0x81)
+		return false;
+	uint8_t b1 = s[1];
+	// Exclude CP932 0x81 pairs whose GBK counterparts are real CJK/kanji characters
+	// (e.g. 丟 0x47, 両 0x49, 並 0x4b, 丼 0x53, 乗 0x5c, 亀 0x77, 亂 0x79,
+	//  亜 0x84, 亞 0x86, 仏 0x96, 仮 0xa2).
+	return (b1 >= 0x40 && b1 <= 0x46)
+		|| b1 == 0x48 || b1 == 0x5b || b1 == 0x5e || b1 == 0x60
+		|| (b1 >= 0x63 && b1 <= 0x6a)
+		|| (b1 >= 0x6d && b1 <= 0x76)
+		|| b1 == 0x78
+		|| (b1 >= 0x7a && b1 <= 0x7c)
+		|| b1 == 0x7e
+		|| (b1 >= 0x80 && b1 <= 0x81)
+		|| (b1 >= 0x99 && b1 <= 0xa1)
+		|| (b1 >= 0xa3 && b1 <= 0xab);
+}
+
+static const uint8_t *sjis_find_matching_close_bracket(const uint8_t *s)
+{
+	if (s[0] != 0x81 || (s[1] != 0x77 && s[1] != 0x79))
+		return NULL;
+	uint8_t close_b1 = s[1] + 1; // 0x77 『 -> 0x78 』, 0x79 【 -> 0x7a 】
+	const uint8_t *p = s + 2;
+	// Deliberately walk on 2-byte GBK pair boundaries so we stay synchronized with
+	// cjk_mixed_display_to_gbk / parts_text_append_bytes and never mistake a GBK
+	// trail byte 0x81 + ASCII 'z'/'x' (e.g. 亂眮z = 81 79 B1 81 7A) for a CP932 close.
+	while (*p) {
+		if (!gbk_display_pair(p)) {
+			p++;
+			continue;
+		}
+		if (p[0] == 0x81 && p[1] == close_b1)
+			return p;
+		p += 2;
+	}
+	return NULL;
+}
+
+static bool sjis_jis_l1_kanji_pair(const uint8_t *s)
+{
+	uint8_t b0 = s[0], b1 = s[1];
+	return (b0 == 0x88 && b1 >= 0x9f && b1 <= 0xfc)
+		|| (b0 >= 0x89 && b0 <= 0x97 && b1 >= 0x40 && b1 <= 0xfc && b1 != 0x7f)
+		|| (b0 == 0x98 && b1 >= 0x40 && b1 <= 0x72);
+}
+
+static bool sjis_codepoint_in_list(int u, const uint16_t *list, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (list[i] == (uint16_t)u)
+			return true;
+	}
+	return false;
+}
+
+static bool sjis_counter_prefix_codepoint(int u)
+{
+	// Exclude prefixes whose CP932 bytes collide with real GBK/Traditional Chinese
+	// characters (e.g. 旧 8B 8C = 媽, 下 89 BA = 壓, 小 8F AC = 彫).
+	static const uint16_t prefixes[] = {
+		0x4e0a, 0x4e2d, 0x5168, 0x524d, 0x53f3, 0x5404, 0x5927, // 上中全前右各大
+		0x5de6, 0x5f8c, 0x65b0, 0x6700, 0x6b8b, 0x6bce,         // 左後新最残毎
+		0x7b2c, 0x7d04, 0x8a08, 0x8d85,                         // 第約計超
+	};
+	return u > 0 && u <= 0xffff && sjis_codepoint_in_list(u, prefixes, sizeof(prefixes) / sizeof(prefixes[0]));
+}
+
+static bool sjis_counter_kanji_codepoint(int u)
+{
+	// Exclude suffixes whose CP932 bytes collide with real GBK/Traditional Chinese
+	// characters (e.g. 重 8F 64 = 廳, 件 8C 8F = 審, 次 8E 9F = 師, 月 8C 8E = 寧,
+	// 日 93 FA = 擔, 巻 8A AA = 姫, 段 92 69 = 抜, 着 92 85 = 拝, 瓶 95 72 = 時).
+	static const uint16_t counters[] = {
+		0x4e07, 0x4e21, 0x4eba, 0x4f4d, 0x4f53, 0x500b, 0x500d, // 万両人位体個倍
+		0x5104, 0x5186, 0x518a, 0x5206, 0x5217, 0x5272, 0x52dd, 0x5339, // 億円冊分列割勝匹
+		0x533a, 0x5343, 0x53f0, 0x53f7, 0x540d, 0x54c1, 0x56de, 0x578b, // 区千台号名品回型
+		0x5ba4, 0x5bfe, 0x5c64, 0x5e2d, 0x5e55, 0x5e74, 0x5ea6, // 室対層席幕年度
+		0x5f0f, 0x5f3e, 0x6226, 0x624b, 0x624d, 0x6483, 0x6557, // 式弾戦手才撃敗
+		0x6642, 0x672c, 0x676f, 0x679a, 0x67a0, 0x68df, 0x6a5f, // 時本杯枚枠棟機
+		0x6b69, 0x6b73, 0x70b9, 0x7389, 0x756a, 0x767a,         // 歩歳点玉番発
+		0x767e, 0x76ee, 0x79d2, 0x7a2e, 0x7ae0, 0x7b49, 0x7bb1, // 百目秒種章等箱
+		0x7bc0, 0x7c92, 0x7d1a, 0x7d44, 0x7f36, 0x7fbd, 0x8272, 0x884c, // 節粒級組缶羽色行
+		0x888b, 0x8a71, 0x8db3, 0x8ecd, 0x8ed2, 0x9023, 0x9031, 0x90e8, // 袋話足軍軒連週部
+		0x9663, 0x968a, 0x968e, 0x96bb, 0x9762, 0x9801, 0x982d, // 陣隊階隻面頁頭
+	};
+	return u > 0 && u <= 0xffff && sjis_codepoint_in_list(u, counters, sizeof(counters) / sizeof(counters[0]));
+}
+
+static bool cjk_string_is_pure_sjis(const uint8_t *s)
+{
+	size_t extended = 0, common = 0, total_kana = 0, run_kana = 0, max_run_kana = 0, sjis_punct = 0;
+	bool has_sjis_only = false;
+	while (*s) {
+		if (!gbk_display_pair(s)) {
+			run_kana = 0;
+			s++;
+			continue;
+		}
+		int sjis = sjis_display_pair(s);
+		int gbk = gbk_lookup(s[0], s[1]);
+		if (!sjis && gbk) {
+			if (!(s[0] == 0xa1 && s[1] == 0xa1)
+					&& !(s[0] == 0xa3 && s[1] >= 0xb0 && s[1] <= 0xb9))
+				return false;
+			run_kana = 0;
+		} else if (sjis) {
+			has_sjis_only |= !gbk;
+			if (sjis_kana_codepoint(sjis)) {
+				total_kana++;
+				run_kana++;
+				if (run_kana > max_run_kana)
+					max_run_kana = run_kana;
+			}
+			if (sjis_unambiguous_punct_pair(s))
+				sjis_punct++;
+			if (s[0] >= 0xa1 && s[0] <= 0xf7 && s[1] >= 0xa1)
+				common++;
+			else
+				extended++;
+		} else {
+			run_kana = 0;
+		}
+		s += 2;
+	}
+	if (common && (total_kana < 2 || extended / 3 < common))
+		return false;
+	return has_sjis_only || max_run_kana >= 2 || sjis_punct >= 1;
+}
+
 char *cjk_mixed_display_to_gbk(const char *text, bool allow_ambiguous)
 {
 	char *out = sjis_display_question_to_gbk(text);
@@ -1350,6 +1570,9 @@ char *cjk_mixed_display_to_gbk(const char *text, bool allow_ambiguous)
 		return out;
 
 	const uint8_t *start = (const uint8_t *)text;
+	bool str_pure_sjis = allow_ambiguous && cjk_string_is_pure_sjis(start);
+	const uint8_t *matched_corner_close = NULL;
+	const uint8_t *matched_lenticular_close = NULL;
 	const uint8_t *s = start;
 	while (*s) {
 		if (!gbk_display_pair(s)) {
@@ -1372,35 +1595,94 @@ char *cjk_mixed_display_to_gbk(const char *text, bool allow_ambiguous)
 			}
 			end += 2;
 		}
+		// Never classify a single 2-byte character (e.g. GBK 係 0x82 0x53 -> CP932 ４)
+		// as a numeric token; single CP932 numeric symbols are handled via sjis_punct.
+		if (end - s < 4)
+			token_is_numeric = false;
 		if (!allow_ambiguous && !(token_is_numeric && has_gbk_digit && has_sjis_separator)) {
 			s = end;
 			continue;
 		}
 		while (s < end) {
 			const uint8_t *run = s;
-			size_t extended = 0, common = 0;
-			bool has_sjis_only = false, has_kana = false, has_kanji = false;
-			int u;
+			size_t extended = 0, common = 0, kana_count = 0, sjis_digit_count = 0;
+			bool has_sjis_only = false, has_kanji = false, has_jis_l1_kanji = false;
+			bool has_sjis_punct = false, has_counter_digit = false;
+			const uint8_t *pending_corner_close = NULL;
+			const uint8_t *pending_lenticular_close = NULL;
+			int u, prev_u = 0;
 			while (s < end && (u = sjis_display_pair(s)) > 0) {
 				has_sjis_only |= !gbk_lookup(s[0], s[1]);
-				has_kana |= (u >= 0x3041 && u <= 0x3096) || (u >= 0x30a1 && u <= 0x30fa);
+				if (sjis_kana_codepoint(u))
+					kana_count++;
 				has_kanji |= u >= 0x4e00 && u <= 0x9fff;
+				has_jis_l1_kanji |= sjis_jis_l1_kanji_pair(s);
+				if (sjis_unambiguous_punct_pair(s)) {
+					has_sjis_punct = true;
+				} else if (s[0] == 0x81 && s[1] == 0x77
+						&& (!matched_corner_close || s >= matched_corner_close)
+						&& !pending_corner_close) {
+					const uint8_t *close = sjis_find_matching_close_bracket(s);
+					if (close) {
+						has_sjis_punct = true;
+						pending_corner_close = close;
+					}
+				} else if (s[0] == 0x81 && s[1] == 0x79
+						&& (!matched_lenticular_close || s >= matched_lenticular_close)
+						&& !pending_lenticular_close) {
+					const uint8_t *close = sjis_find_matching_close_bracket(s);
+					if (close) {
+						has_sjis_punct = true;
+						pending_lenticular_close = close;
+					}
+				}
+				if (u >= 0xff10 && u <= 0xff19) {
+					sjis_digit_count++;
+					// Only 0x82 0x53 (CP932 '４') collides with a common GBK kanji ('係');
+					// require an adjacent Japanese counter kanji (e.g. 第４章 / ４章) for it
+					// so GBK words like 係數 or 關係欄 stay GBK.
+					if (!(s[0] == 0x82 && s[1] == 0x53)) {
+						has_counter_digit = true;
+					} else if (sjis_counter_prefix_codepoint(prev_u)
+							|| (s + 2 < end && sjis_counter_kanji_codepoint(sjis_display_pair(s + 2)))) {
+						has_counter_digit = true;
+					}
+				}
 				if (s[0] >= 0xa1 && s[0] <= 0xf7 && s[1] >= 0xa1)
 					common++;
 				else
 					extended++;
+				prev_u = u;
 				s += 2;
 			}
 			if (run == s) {
 				s += 2;
 				continue;
 			}
-			// Prefer GBK inside a GB2312 run, and require text evidence next to GBK.
-			if (!token_is_numeric && !has_sjis_only
-					&& ((common && (!has_kana || extended / 3 < common))
+			bool has_kana = kana_count > 0;
+			// Prefer GBK inside a GB2312 run, and require positive Shift-JIS evidence
+			// so dual-valid GBK/3+GBK/4 characters (e.g. char-by-char dialogue 剣/鎧/険/書/報
+			// or short kanji words like 戦闘/時間/標準/係數/關係欄) are never misread as CP932.
+			if (!token_is_numeric && !has_sjis_only) {
+				if ((common && (!has_kana || extended / 3 < common))
 						|| token_has_gbk_text
-						|| (token_has_gbk && (extended < 2 || (!has_kana && !has_kanji)))))
-				continue;
+						|| (token_has_gbk && (extended < 2 || (!has_kana && !has_kanji))))
+					continue;
+				if (!str_pure_sjis) {
+					if (extended == 1 && !common) {
+						if (!has_sjis_punct)
+							continue;
+					} else if (!(kana_count >= 2 || has_sjis_punct || sjis_digit_count >= 2
+							|| has_counter_digit
+							|| (kana_count == 1 && (extended >= 3 || has_jis_l1_kanji)))) {
+						continue;
+					}
+				}
+			}
+			if (pending_corner_close)
+				matched_corner_close = pending_corner_close;
+			if (pending_lenticular_close)
+				matched_lenticular_close = pending_lenticular_close;
 			for (const uint8_t *p = run; p < s; p += 2) {
 				int code = sjis_display_pair(p);
 				if (!allow_ambiguous && code != 0xff0f && code != 0xff1a)
@@ -1416,6 +1698,571 @@ char *cjk_mixed_display_to_gbk(const char *text, bool allow_ambiguous)
 		}
 	}
 	return out;
+}
+
+static bool gbk_display_pair_bounded(const uint8_t *s, const uint8_t *end)
+{
+	return s + 1 < end && gbk_display_pair(s);
+}
+
+struct cjk_dialog_run_stats {
+	size_t common;
+	size_t extended;
+	bool has_sjis_only;
+	bool has_sjis_punct;
+	bool all_sjis_punct_or_space;
+};
+
+static bool cjk_dialog_is_sjis_punct_pair(const uint8_t *p)
+{
+	if (p[0] != 0x81)
+		return false;
+	switch (p[1]) {
+	case 0x41: // 、
+	case 0x42: // 。
+	case 0x45: // ・
+	case 0x46: // ：
+	case 0x47: // ；
+	case 0x48: // ？
+	case 0x49: // ！
+	case 0x63: // …
+	case 0x69: // （
+	case 0x6a: // ）
+	case 0x6d: // ［
+	case 0x6e: // ］
+	case 0x71: // 〈
+	case 0x72: // 〉
+	case 0x73: // 《
+	case 0x74: // 》
+	case 0x75: // 「
+	case 0x76: // 」
+	case 0x77: // 『
+	case 0x78: // 』
+	case 0x79: // 【
+	case 0x7a: // 】
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool cjk_dialog_is_sjis_hw_kana_run(const uint8_t *s, const uint8_t *end)
+{
+	size_t len = (size_t)(end - s);
+	if (!len)
+		return false;
+	// Odd-length 0xA1..0xDF runs cannot be valid GBK double-byte sequences.
+	if (len & 1u)
+		return true;
+	// Any pair unmapped in GBK cannot be valid GBK text.
+	for (size_t i = 0; i < len; i += 2) {
+		if (!gbk_lookup(s[i], s[i + 1]))
+			return true;
+	}
+	// Even-length 0xA1..0xDF runs overlap GB2312 (e.g. 中文/系统); only match
+	// explicit CP932 half-width katakana system words inside a CP932 dialog.
+	static const struct {
+		const uint8_t bytes[6];
+		uint8_t len;
+	} hw_words[] = {
+		{ { 0xcc, 0xa7, 0xb2, 0xd9 }, 4 },                   // ﾌｧｲﾙ
+		{ { 0xbe, 0xb0, 0xcc, 0xde }, 4 },                   // ｾｰﾌﾞ
+		{ { 0xdb, 0xb0, 0xc4, 0xde }, 4 },                   // ﾛｰﾄﾞ
+		{ { 0xc3, 0xde, 0xb0, 0xc0 }, 4 },                   // ﾃﾞｰﾀ
+		{ { 0xbc, 0xbd, 0xc3, 0xd1 }, 4 },                   // ｼｽﾃﾑ
+		{ { 0xd2, 0xaf, 0xbe, 0xb0, 0xbc, 0xde }, 6 },       // ﾒｯｾｰｼﾞ
+		{ { 0xc0, 0xb2, 0xc4, 0xd9 }, 4 },                   // ﾀｲﾄﾙ
+	};
+	for (size_t i = 0; i < sizeof(hw_words) / sizeof(hw_words[0]); i++) {
+		size_t wlen = hw_words[i].len;
+		if (wlen > len)
+			continue;
+		for (size_t off = 0; off <= len - wlen; off++) {
+			if (!memcmp(s + off, hw_words[i].bytes, wlen))
+				return true;
+		}
+	}
+	return false;
+}
+
+static void cjk_dialog_scan_sjis_run(const uint8_t *run, const uint8_t *end,
+		struct cjk_dialog_run_stats *st)
+{
+	memset(st, 0, sizeof(*st));
+	st->all_sjis_punct_or_space = (run < end);
+	for (const uint8_t *p = run; p < end; p += 2) {
+		if (!gbk_lookup(p[0], p[1]))
+			st->has_sjis_only = true;
+		if (p[0] >= 0xa1 && p[0] <= 0xf7 && p[1] >= 0xa1)
+			st->common++;
+		else
+			st->extended++;
+		if (cjk_dialog_is_sjis_punct_pair(p))
+			st->has_sjis_punct = true;
+		else if (!(p[0] == 0x81 && p[1] == 0x40))
+			st->all_sjis_punct_or_space = false;
+	}
+}
+
+#define CJK_DIALOG_PHRASE_NOUN    1u
+#define CJK_DIALOG_PHRASE_GRAMMAR 2u
+
+/* Recognized CP932 System 4 dialog keywords and sentence endings.
+ * Matched strictly on 2-byte pair boundaries inside valid Shift-JIS runs so
+ * arbitrary dual-valid GBK text (e.g. 傑傑傑傑, 偽鈔偵測機) is never overridden. */
+static unsigned cjk_dialog_run_sjis_phrase_flags(const uint8_t *run, const uint8_t *end,
+		bool require_unremapped_kana)
+{
+	static const struct {
+		const uint8_t bytes[10];
+		uint8_t len;
+		uint8_t flag;
+	} phrases[] = {
+		{ { 0x83, 0x5a, 0x81, 0x5b, 0x83, 0x75 }, 6, CJK_DIALOG_PHRASE_NOUN },                         // セーブ
+		{ { 0x83, 0x8d, 0x81, 0x5b, 0x83, 0x68 }, 6, CJK_DIALOG_PHRASE_NOUN },                         // ロード
+		{ { 0x83, 0x66, 0x81, 0x5b, 0x83, 0x5e }, 6, CJK_DIALOG_PHRASE_NOUN },                         // データ
+		{ { 0x83, 0x47, 0x83, 0x89, 0x81, 0x5b }, 6, CJK_DIALOG_PHRASE_NOUN },                         // エラー
+		{ { 0x83, 0x74, 0x83, 0x40, 0x83, 0x43, 0x83, 0x8b }, 8, CJK_DIALOG_PHRASE_NOUN },             // ファイル
+		{ { 0x83, 0x56, 0x83, 0x58, 0x83, 0x65, 0x83, 0x80 }, 8, CJK_DIALOG_PHRASE_NOUN },             // システム
+		{ { 0x83, 0x5e, 0x83, 0x43, 0x83, 0x67, 0x83, 0x8b }, 8, CJK_DIALOG_PHRASE_NOUN },             // タイトル
+		{ { 0x83, 0x81, 0x83, 0x62, 0x83, 0x5a, 0x81, 0x5b, 0x83, 0x57 }, 10, CJK_DIALOG_PHRASE_NOUN },// メッセージ
+		{ { 0x83, 0x81, 0x83, 0x82, 0x83, 0x8a }, 6, CJK_DIALOG_PHRASE_NOUN },                         // メモリ
+		{ { 0x82, 0xb5, 0x82, 0xdc, 0x82, 0xb5, 0x82, 0xbd }, 8, CJK_DIALOG_PHRASE_GRAMMAR },          // しました
+		{ { 0x82, 0xea, 0x82, 0xdc, 0x82, 0xb5, 0x82, 0xbd }, 8, CJK_DIALOG_PHRASE_GRAMMAR },          // れました
+		{ { 0x82, 0xea, 0x82, 0xdc, 0x82, 0xb7 }, 6, CJK_DIALOG_PHRASE_GRAMMAR },                      // れます
+		{ { 0x82, 0xdc, 0x82, 0xb7, 0x82, 0xa9, 0x81, 0x48 }, 8, CJK_DIALOG_PHRASE_GRAMMAR },          // ますか？
+		{ { 0x82, 0xb5, 0x82, 0xdc, 0x82, 0xb7, 0x82, 0xa9 }, 8, CJK_DIALOG_PHRASE_GRAMMAR },          // しますか
+		{ { 0x82, 0xe8, 0x82, 0xdc, 0x82, 0xb7, 0x82, 0xa9 }, 8, CJK_DIALOG_PHRASE_GRAMMAR },          // りますか
+		{ { 0x82, 0xc5, 0x82, 0xb7, 0x82, 0xa9 }, 6, CJK_DIALOG_PHRASE_GRAMMAR },                      // ですか
+		{ { 0x82, 0xb7, 0x82, 0xe9, 0x81, 0x48 }, 6, CJK_DIALOG_PHRASE_GRAMMAR },                      // する？
+		{ { 0x82, 0xdc, 0x82, 0xb9, 0x82, 0xf1 }, 6, CJK_DIALOG_PHRASE_GRAMMAR },                      // ません
+		{ { 0x82, 0xc4, 0x82, 0xa2, 0x82, 0xdc, 0x82, 0xb7 }, 8, CJK_DIALOG_PHRASE_GRAMMAR },          // ています
+		{ { 0x82, 0xc9, 0x8e, 0xb8, 0x94, 0x73 }, 6, CJK_DIALOG_PHRASE_GRAMMAR },                      // に失敗
+		{ { 0x95, 0x73, 0x90, 0xb3, 0x82, 0xc5, 0x82, 0xb7 }, 8, CJK_DIALOG_PHRASE_GRAMMAR },          // 不正です
+		{ { 0x82, 0xad, 0x82, 0xbe, 0x82, 0xb3, 0x82, 0xa2 }, 8, CJK_DIALOG_PHRASE_GRAMMAR },          // ください
+		{ { 0x82, 0xdc, 0x82, 0xb5, 0x82, 0xbd, 0x81, 0x42 }, 8, CJK_DIALOG_PHRASE_GRAMMAR },          // ました。
+		{ { 0x82, 0xdc, 0x82, 0xb7, 0x81, 0x42 }, 6, CJK_DIALOG_PHRASE_GRAMMAR },                      // ます。
+		{ { 0x82, 0xc5, 0x82, 0xb7, 0x81, 0x42 }, 6, CJK_DIALOG_PHRASE_GRAMMAR },                      // です。
+	};
+	unsigned flags = 0;
+	size_t run_len = (size_t)(end - run);
+	for (size_t i = 0; i < sizeof(phrases) / sizeof(phrases[0]); i++) {
+		if (flags & phrases[i].flag)
+			continue;
+		size_t plen = phrases[i].len;
+		if (plen > run_len)
+			continue;
+		for (size_t off = 0; off <= run_len - plen; off += 2) {
+			if (memcmp(run + off, phrases[i].bytes, plen))
+				continue;
+			if (!require_unremapped_kana) {
+				flags |= phrases[i].flag;
+				break;
+			}
+			bool ok = true;
+			for (size_t k = 0; k < plen; k += 2) {
+				uint8_t b1 = run[off + k];
+				uint8_t b2 = run[off + k + 1];
+				bool check_unremapped = (b1 == 0x82 && b2 >= 0x9f && b2 <= 0xf1)
+					|| (b1 == 0x83 && b2 >= 0x40 && b2 <= 0x96)
+					|| (b1 == 0x81 && (b2 == 0x42 || b2 == 0x48 || b2 == 0x5b));
+				if (check_unremapped
+						&& mai_s2u[b1 - 0x80][b2 - 0x40] != (uint16_t)s2u[b1 - 0x80][b2 - 0x40]) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) {
+				flags |= phrases[i].flag;
+				break;
+			}
+		}
+		if (flags == (CJK_DIALOG_PHRASE_NOUN | CJK_DIALOG_PHRASE_GRAMMAR))
+			break;
+	}
+	return flags;
+}
+
+static bool cjk_dialog_run_has_sjis_phrase(const uint8_t *run, const uint8_t *end)
+{
+	return cjk_dialog_run_sjis_phrase_flags(run, end, false) != 0;
+}
+
+static bool cjk_dialog_is_sjis_jp_particle(uint8_t b1, uint8_t b2)
+{
+	if (b1 != 0x82)
+		return false;
+	switch (b2) {
+	case 0xaa: // が
+	case 0xc5: // で
+	case 0xc6: // と
+	case 0xc9: // に
+	case 0xcc: // の
+	case 0xcd: // は
+	case 0xd6: // へ
+	case 0xf0: // を
+		return true;
+	default:
+		return false;
+	}
+}
+
+struct cjk_dialog_mai_stats {
+	unsigned phrase_flags;
+	size_t unremapped_hira;
+	size_t unremapped_kata;
+	size_t han_count;
+	bool has_jp_particle;
+};
+
+static bool cjk_dialog_mai_stats_is_cp932(const struct cjk_dialog_mai_stats *st)
+{
+	size_t total_kana = st->unremapped_hira + st->unremapped_kata;
+	if ((st->phrase_flags & CJK_DIALOG_PHRASE_GRAMMAR) && st->unremapped_hira > 0
+			&& (total_kana * 2 >= st->han_count || st->han_count <= 4))
+		return true;
+	if ((st->phrase_flags & CJK_DIALOG_PHRASE_NOUN) && st->unremapped_hira > 0
+			&& st->has_jp_particle && total_kana >= st->han_count)
+		return true;
+	return false;
+}
+
+static const uint8_t *cjk_dialog_find_sjis_quote_close(const uint8_t *s, const uint8_t *end,
+		uint8_t close_b2)
+{
+	const uint8_t *q = s;
+	while (q < end && *q != '\n' && *q != '\r') {
+		if (*q <= 0x7f) {
+			q++;
+			continue;
+		}
+		if (q + 1 < end) {
+			if (q[0] == 0x81 && q[1] == close_b2)
+				return q;
+			if (SJIS_2BYTE(q[0]) || gbk_display_pair_bounded(q, end)) {
+				q += 2;
+				continue;
+			}
+		}
+		q++;
+	}
+	return NULL;
+}
+
+static bool cjk_dialog_mai_is_cp932(const uint8_t *src, size_t len)
+{
+	const uint8_t *s = src;
+	const uint8_t *end = src + len;
+	const uint8_t *quote_close = NULL;
+	struct cjk_dialog_mai_stats all = { 0 };
+	struct cjk_dialog_mai_stats outer = { 0 };
+
+	while (s < end) {
+		if (quote_close && s >= quote_close) {
+			quote_close = NULL;
+			if (s + 1 < end && s[0] == 0x81 && (s[1] == 0x78 || s[1] == 0x7a)) {
+				s += 2;
+				continue;
+			}
+		}
+		if (!quote_close && s + 1 < end && s[0] == 0x81 && (s[1] == 0x77 || s[1] == 0x79)) {
+			const uint8_t *close = cjk_dialog_find_sjis_quote_close(s + 2, end, s[1] + 1);
+			if (close) {
+				quote_close = close;
+				s += 2;
+				continue;
+			}
+		}
+		if (!SJIS_2BYTE(*s) || s + 1 >= end || sjis_display_pair(s) <= 0) {
+			s++;
+			continue;
+		}
+		bool in_quote = (quote_close != NULL);
+		const uint8_t *run = s;
+		while (s + 1 < end && SJIS_2BYTE(*s) && sjis_display_pair(s) > 0) {
+			if (quote_close && s == quote_close)
+				break;
+			if (!quote_close && s[0] == 0x81 && (s[1] == 0x77 || s[1] == 0x79)
+					&& cjk_dialog_find_sjis_quote_close(s + 2, end, s[1] + 1))
+				break;
+			s += 2;
+		}
+		unsigned rflags = cjk_dialog_run_sjis_phrase_flags(run, s, true);
+		all.phrase_flags |= rflags;
+		if (!in_quote)
+			outer.phrase_flags |= rflags;
+		for (const uint8_t *p = run; p < s; p += 2) {
+			uint8_t b1 = p[0];
+			uint8_t b2 = p[1];
+			bool remapped = mai_s2u[b1 - 0x80][b2 - 0x40] != (uint16_t)s2u[b1 - 0x80][b2 - 0x40];
+			if (!remapped && b1 == 0x82 && b2 >= 0x9f && b2 <= 0xf1) {
+				all.unremapped_hira++;
+				if (!in_quote)
+					outer.unremapped_hira++;
+				if (cjk_dialog_is_sjis_jp_particle(b1, b2)) {
+					all.has_jp_particle = true;
+					if (!in_quote)
+						outer.has_jp_particle = true;
+				}
+			} else if (!remapped && b1 == 0x83 && b2 >= 0x40 && b2 <= 0x96) {
+				all.unremapped_kata++;
+				if (!in_quote)
+					outer.unremapped_kata++;
+			} else if (remapped || b1 >= 0x88) {
+				all.han_count++;
+				if (!in_quote)
+					outer.han_count++;
+			}
+		}
+	}
+
+	return cjk_dialog_mai_stats_is_cp932(&outer) || cjk_dialog_mai_stats_is_cp932(&all);
+}
+
+static bool cjk_dialog_is_sjis_kana_pair(const uint8_t *p)
+{
+	return (p[0] == 0x82 && p[1] >= 0x9f && p[1] <= 0xf1)
+		|| (p[0] == 0x83 && p[1] >= 0x40 && p[1] <= 0x96);
+}
+
+static char *cjk_dialog_mai_text_to_utf8(const uint8_t *src, size_t len)
+{
+	// In CHS.TBL / UIF / mai/word.mai patches, translated dialogs use the custom
+	// Shift-JIS remap table, whereas untranslated system dialogs (e.g. "タイトルに
+	// 戻りますか？") remain raw CP932 (occasionally embedding a GBK GameName or path).
+	// Classify the dialog as a whole so multiline continuation lines stay consistent
+	// and a lone katakana loanword inside a translated Chinese dialog never overrides
+	// CHS.TBL decoding.
+	if (!cjk_dialog_mai_is_cp932(src, len))
+		return cjk2utf_impl((const char *)src, len, sys4_text_is_gbk, true);
+
+	uint8_t *dst = xmalloc(len * 3 + 1);
+	uint8_t *dstp = dst;
+	const uint8_t *s = src;
+	const uint8_t *end = src + len;
+
+	while (s < end) {
+		if (*s <= 0x7f) {
+			*dstp++ = *s++;
+			continue;
+		}
+		// Consume maximal half-width katakana runs (0xa1..0xdf) before trying
+		// embedded-GBK pairing so odd-length or known half-width words like
+		// ｴﾗｰ / ﾌｧｲﾙ are never partially re-paired into GBK glyphs (e.g. ｴ装),
+		// unless the trailing byte continues a GBK character with an ASCII-range
+		// trail byte (e.g. 遊 = 0xDF 0x5B in 中文遊戲 / 遊戲).
+		if (*s >= 0xa1 && *s <= 0xdf) {
+			const uint8_t *hw_end = s;
+			while (hw_end < end && *hw_end >= 0xa1 && *hw_end <= 0xdf)
+				hw_end++;
+			bool crosses_gbk_pair = ((size_t)(hw_end - s) & 1u) != 0
+				&& hw_end < end && *hw_end <= 0x7f
+				&& gbk_display_pair_bounded(hw_end - 1, end)
+				&& gbk_lookup(hw_end[-1], hw_end[0]) > 0
+				&& gbk_display_pair_bounded(hw_end + 1, end)
+				&& gbk_lookup(hw_end[1], hw_end[2]) > 0
+				&& !cjk_dialog_is_sjis_punct_pair(hw_end + 1)
+				&& !cjk_dialog_is_sjis_kana_pair(hw_end + 1);
+			bool clean_hw_end = (hw_end == end) || (*hw_end <= 0x7f)
+				|| (hw_end + 1 < end && *hw_end <= 0x9f
+					&& SJIS_2BYTE(*hw_end) && sjis_display_pair(hw_end) > 0);
+			if (clean_hw_end && !crosses_gbk_pair
+					&& cjk_dialog_is_sjis_hw_kana_run(s, hw_end)) {
+				for (const uint8_t *p = s; p < hw_end; p++)
+					encode_utf8_bmp(0xff60 + (*p - 0xa0), &dstp);
+				s = hw_end;
+				continue;
+			}
+		}
+		// Detect embedded GBK runs (e.g. GBK GameName inside 『%s』 or GBK path)
+		// that start with a non-CP932-2byte or unmapped CP932 pair.
+		bool non_cp932_start = (*s >= 0xa1 && *s <= 0xdf)
+			|| (SJIS_2BYTE(*s) && s + 1 < end && sjis_display_pair(s) <= 0);
+		bool ascii_trail_continues_gbk = (*s >= 0xa1 && *s <= 0xdf)
+			&& s + 1 < end && s[1] < 0xa1
+			&& gbk_display_pair_bounded(s + 2, end)
+			&& gbk_lookup(s[2], s[3]) > 0
+			&& !cjk_dialog_is_sjis_punct_pair(s + 2)
+			&& !cjk_dialog_is_sjis_kana_pair(s + 2);
+		if (non_cp932_start && gbk_display_pair_bounded(s, end)
+				&& gbk_lookup(s[0], s[1]) > 0
+				&& (!(*s >= 0xa1 && *s <= 0xdf && s[1] < 0xa1) || ascii_trail_continues_gbk)) {
+			const uint8_t *q = s;
+			bool all_hw = true;
+			bool has_gbk_evidence = false;
+			while (gbk_display_pair_bounded(q, end)
+					&& gbk_lookup(q[0], q[1]) > 0
+					&& !cjk_dialog_is_sjis_punct_pair(q)
+					&& !cjk_dialog_is_sjis_kana_pair(q)) {
+				if (q[0] < 0xa1 || q[0] > 0xdf || q[1] < 0xa1 || q[1] > 0xdf)
+					all_hw = false;
+				if ((q[0] >= 0xa1 && q[0] <= 0xf7 && q[1] >= 0xa1)
+						|| sjis_display_pair(q) <= 0)
+					has_gbk_evidence = true;
+				q += 2;
+			}
+			bool clean_end = (q == end) || (*q <= 0x7f)
+				|| (SJIS_2BYTE(*q) && q + 1 < end && sjis_display_pair(q) > 0);
+			if (q > s && has_gbk_evidence && clean_end
+					&& !(all_hw && cjk_dialog_is_sjis_hw_kana_run(s, q))) {
+				for (const uint8_t *g = s; g < q; g += 2)
+					encode_utf8_bmp(gbk_lookup(g[0], g[1]), &dstp);
+				s = q;
+				continue;
+			}
+		}
+		if (*s >= 0xa1 && *s <= 0xdf) {
+			encode_utf8_bmp(0xff60 + (*s++ - 0xa0), &dstp);
+		} else if (SJIS_2BYTE(*s) && s + 1 < end) {
+			int u = sjis_display_pair(s);
+			encode_utf8_bmp(u > 0 ? u : 0xfffd, &dstp);
+			s += 2;
+		} else {
+			encode_utf8_bmp(0xfffd, &dstp);
+			s++;
+		}
+	}
+	*dstp = '\0';
+	return (char *)dst;
+}
+
+static bool cjk_dialog_run_is_strong_sjis(const uint8_t *run, const uint8_t *end,
+		const struct cjk_dialog_run_stats *st)
+{
+	if (st->has_sjis_only)
+		return true;
+	if (st->common && st->extended / 3 < st->common)
+		return false;
+	return cjk_dialog_run_has_sjis_phrase(run, end);
+}
+
+static bool cjk_dialog_has_sjis_evidence(const uint8_t *src, const uint8_t *end)
+{
+	const uint8_t *s = src;
+	while (s < end) {
+		if (!gbk_display_pair_bounded(s, end)) {
+			s++;
+			continue;
+		}
+		const uint8_t *tok_end = s;
+		bool token_has_gbk_text = false;
+		while (gbk_display_pair_bounded(tok_end, end)) {
+			int sjis = sjis_display_pair(tok_end);
+			int gbk = gbk_lookup(tok_end[0], tok_end[1]);
+			if (!sjis && gbk) {
+				token_has_gbk_text |= !(tok_end[0] == 0xa1 && tok_end[1] == 0xa1)
+					&& !(tok_end[0] == 0xa3 && tok_end[1] >= 0xb0 && tok_end[1] <= 0xb9);
+			}
+			tok_end += 2;
+		}
+		while (s < tok_end) {
+			const uint8_t *run = s;
+			while (s < tok_end && sjis_display_pair(s) > 0)
+				s += 2;
+			if (run == s) {
+				s += 2;
+				continue;
+			}
+			struct cjk_dialog_run_stats st;
+			cjk_dialog_scan_sjis_run(run, s, &st);
+			if (st.has_sjis_only || (!token_has_gbk_text && cjk_dialog_run_is_strong_sjis(run, s, &st)))
+				return true;
+		}
+	}
+	return false;
+}
+
+char *cjk_dialog_text_to_utf8(const char *_src, size_t len)
+{
+	if (!_src)
+		return NULL;
+	if (!len) {
+		len = strlen(_src);
+	} else {
+		const char *nul = memchr(_src, '\0', len);
+		if (nul)
+			len = (size_t)(nul - _src);
+	}
+	if (!len)
+		return mai_sjis2utf(_src, len);
+	if (sys4_mai_active)
+		return cjk_dialog_mai_text_to_utf8((const uint8_t *)_src, len);
+	if (!sys4_text_is_gbk)
+		return mai_sjis2utf(_src, len);
+
+	const uint8_t *src = (const uint8_t *)_src;
+	const uint8_t *end = src + len;
+	if (!cjk_dialog_has_sjis_evidence(src, end))
+		return mai_sjis2utf(_src, len);
+
+	uint8_t *dst = xmalloc(len * 3 + 1);
+	uint8_t *dstp = dst;
+	const uint8_t *s = src;
+	while (s < end) {
+		if (*s >= 0xa1 && *s <= 0xdf) {
+			const uint8_t *na_end = s;
+			bool all_hw = true;
+			while (na_end < end && *na_end >= 0x80) {
+				if (*na_end < 0xa1 || *na_end > 0xdf)
+					all_hw = false;
+				na_end++;
+			}
+			bool crosses_gbk_pair = ((size_t)(na_end - s) & 1u) != 0
+				&& na_end < end
+				&& gbk_display_pair_bounded(na_end - 1, end)
+				&& gbk_lookup(na_end[-1], na_end[0]) > 0;
+			if (all_hw && !crosses_gbk_pair && cjk_dialog_is_sjis_hw_kana_run(s, na_end)) {
+				for (const uint8_t *p = s; p < na_end; p++)
+					encode_utf8_bmp(0xff60 + (*p - 0xa0), &dstp);
+				s = na_end;
+				continue;
+			}
+		}
+		if (!gbk_display_pair_bounded(s, end)) {
+			if (*s <= 0x7f)
+				*dstp++ = *s;
+			else if (*s == 0x80)
+				encode_utf8_bmp(0x20ac, &dstp);
+			else
+				encode_utf8_bmp(0xfffd, &dstp);
+			s++;
+			continue;
+		}
+		const uint8_t *tok_end = s;
+		bool token_has_gbk_text = false;
+		while (gbk_display_pair_bounded(tok_end, end)) {
+			int sjis = sjis_display_pair(tok_end);
+			int gbk = gbk_lookup(tok_end[0], tok_end[1]);
+			if (!sjis && gbk) {
+				token_has_gbk_text |= !(tok_end[0] == 0xa1 && tok_end[1] == 0xa1)
+					&& !(tok_end[0] == 0xa3 && tok_end[1] >= 0xb0 && tok_end[1] <= 0xb9);
+			}
+			tok_end += 2;
+		}
+		while (s < tok_end) {
+			const uint8_t *run = s;
+			while (s < tok_end && sjis_display_pair(s) > 0)
+				s += 2;
+			if (run == s) {
+				int g = gbk_lookup(s[0], s[1]);
+				encode_utf8_bmp(g ? g : 0xfffd, &dstp);
+				s += 2;
+				continue;
+			}
+			struct cjk_dialog_run_stats st;
+			cjk_dialog_scan_sjis_run(run, s, &st);
+			bool decode_as_sjis = st.has_sjis_only
+				|| (!token_has_gbk_text
+					&& (cjk_dialog_run_is_strong_sjis(run, s, &st)
+						|| (st.all_sjis_punct_or_space && st.has_sjis_punct)));
+			for (const uint8_t *p = run; p < s; p += 2) {
+				int code = decode_as_sjis ? sjis_display_pair(p) : gbk_lookup(p[0], p[1]);
+				encode_utf8_bmp(code ? code : 0xfffd, &dstp);
+			}
+		}
+	}
+	*dstp = '\0';
+	return (char *)dst;
 }
 
 struct string *cjk_display_log_line(struct string *line)
@@ -1587,8 +2434,9 @@ static bool seg_is_strict_sjis_non_gb2312(const uint8_t *src, size_t len)
 			i++;
 			continue;
 		}
-		// Halfwidth katakana in CP932 (0xA1..0xDF) cannot disambiguate from GB2312 lead bytes.
-		if (b0 >= 0xa0 && b0 <= 0xdf)
+		// Restrict to standard CP932 double-byte lead ranges (0x81..0x9F, 0xE0..0xEF);
+		// rejects halfwidth kana (0xA1..0xDF) and user/extended ranges (>= 0xF0).
+		if (!((b0 >= 0x81 && b0 <= 0x9f) || (b0 >= 0xe0 && b0 <= 0xef)))
 			return false;
 		if (i + 1 >= len || !src[i + 1])
 			return false;
@@ -1597,7 +2445,10 @@ static bool seg_is_strict_sjis_non_gb2312(const uint8_t *src, size_t len)
 			return false;
 		size_t r = (size_t)(b0 - 0x80);
 		size_t c = (size_t)(b1 - 0x40);
-		if (r >= sizeof(s2u) / sizeof(s2u[0]) || c >= sizeof(s2u_80) / sizeof(s2u_80[0]) || s2u[r][c] <= 0)
+		if (r >= sizeof(s2u) / sizeof(s2u[0]) || c >= sizeof(s2u_80) / sizeof(s2u_80[0]))
+			return false;
+		int u = s2u[r][c];
+		if (u <= 0 || (u == 0x30fb && (b0 != 0x81 || b1 != 0x45)))
 			return false;
 		cjk_pairs++;
 		if (b0 < 0xa1 || b1 < 0xa1)
@@ -1714,6 +2565,49 @@ static bool encode_utf8_to_gbk_strict(const char *seg, size_t seg_len, uint8_t *
 	return true;
 }
 
+static void utf8_jp_filename_quality(const char *seg, size_t seg_len, int *score_out, size_t *mojibake_out)
+{
+	int score = 0;
+	size_t mojibake = 0;
+	const uint8_t *p = (const uint8_t *)seg;
+	const uint8_t *end = p + seg_len;
+	while (p < end && *p) {
+		if (*p <= 0x7f) {
+			p++;
+			continue;
+		}
+		int u = 0;
+		if ((*p & 0xe0) == 0xc0 && p + 1 < end && (p[1] & 0xc0) == 0x80) {
+			u = ((p[0] & 0x1f) << 6) | (p[1] & 0x3f);
+			p += 2;
+		} else if ((*p & 0xf0) == 0xe0 && p + 2 < end && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80) {
+			u = ((p[0] & 0x0f) << 12) | ((p[1] & 0x3f) << 6) | (p[2] & 0x3f);
+			p += 3;
+		} else {
+			p++;
+			continue;
+		}
+		if ((u >= 0x3041 && u <= 0x3096) || (u >= 0x30a1 && u <= 0x30fa) ||
+		    (u >= 0x3000 && u <= 0x303f) || u == 0x30fb || u == 0x30fc ||
+		    (u >= 0xff01 && u <= 0xff5e)) {
+			score += 3;
+			continue;
+		}
+		int sj = cjk_encode_codepoint(u, false);
+		if ((sj >= 0x8140 && sj <= 0x84be) || (sj >= 0x889f && sj <= 0x9872)) {
+			score += 2;
+		} else if (sj >= 0x989f && sj <= 0xeaa4) {
+			score -= 1;
+			mojibake++;
+		} else {
+			score -= 3;
+			mojibake++;
+		}
+	}
+	*score_out = score;
+	*mojibake_out = mojibake;
+}
+
 /* Repair a UTF-8 path/filename that contains CP932-as-GBK mojibake
  * (e.g. "愴崙儔儞僗GA.ald" -> "戦国ランスGA.ald"). Returns newly allocated string if repaired, else NULL. */
 char *cjk_repair_sjis_as_gbk_utf8(const char *utf)
@@ -1752,14 +2646,20 @@ char *cjk_repair_sjis_as_gbk_utf8(const char *utf)
 				char *sjis_utf = cjk2utf_strict_buf((const char *)gbk_bytes, gbk_len, false, NULL, 0, &ok);
 				if (sjis_utf && ok) {
 					size_t rlen = strlen(sjis_utf);
-					if (out_len + rlen + 2 > out_cap) {
-						out_cap = out_len + rlen + 64;
-						out = xrealloc(out, out_cap);
+					int orig_score = 0, rep_score = 0;
+					size_t orig_mojibake = 0, rep_mojibake = 0;
+					utf8_jp_filename_quality(utf + seg_start, seg_len, &orig_score, &orig_mojibake);
+					utf8_jp_filename_quality(sjis_utf, rlen, &rep_score, &rep_mojibake);
+					if (orig_mojibake > 0 && rep_score > orig_score && rep_mojibake < orig_mojibake) {
+						if (out_len + rlen + 2 > out_cap) {
+							out_cap = out_len + rlen + 64;
+							out = xrealloc(out, out_cap);
+						}
+						memcpy(out + out_len, sjis_utf, rlen);
+						out_len += rlen;
+						changed = true;
+						seg_repaired = true;
 					}
-					memcpy(out + out_len, sjis_utf, rlen);
-					out_len += rlen;
-					changed = true;
-					seg_repaired = true;
 				}
 				free(sjis_utf);
 			}
@@ -1940,8 +2840,6 @@ char *cjk_gbk_zenkaku_to_sjis_buf(const char *src, size_t len, char *buf, size_t
 }
 
 #ifdef _WIN32
-#include <windows.h>
-
 wchar_t *utf8_to_wchar(const char *str)
 {
 	int nr_wchars = MultiByteToWideChar(CP_UTF8, 0, str, -1, NULL, 0);

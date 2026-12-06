@@ -1,5 +1,7 @@
 /* AIN v12 name-based EX readers, GPL-2.0-or-later. */
 #include <ctype.h>
+#include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "system4/ain.h"
@@ -185,7 +187,12 @@ static void mainex_init(void)
 		ex_free(readers[1]);
 		readers[1] = NULL;
 	}
-	if (!config.ex_path || !(readers[1] = ex_read_file(config.ex_path)))
+	if (!config.ex_path) {
+		WARNING("No .ex file found; initializing empty MainEXFile");
+		readers[1] = xcalloc(1, sizeof(struct ex));
+		return;
+	}
+	if (!(readers[1] = ex_read_file(config.ex_path)))
 		ERROR("Failed to load main EX file: %s", config.ex_path);
 }
 
@@ -305,31 +312,69 @@ static bool mainex_exists(struct string *name, int id)
 static bool mainex_aexists(struct string *name, int index, int id) { return avalue(name, index, id); }
 static bool mainex_a2exists(struct string *name, int row, int col, int id) { return a2value(name, row, col, id); }
 
-#define EX_NUMERIC_GETTERS(label, ctype, ex_type, member) \
-	static ctype mainex_##label(struct string *name, ctype fallback, int id) { \
-		struct ex_value *v = value(name, id); \
-		return v && v->type == ex_type ? v->member : fallback; \
-	} \
-	static ctype mainex_a2##label(struct string *name, int row, int col, ctype fallback, int id) { \
-		struct ex_value *v = a2value(name, row, col, id); \
-		return v && v->type == ex_type ? v->member : fallback; \
+static bool ex_value_to_int(const struct ex_value *v, int *out)
+{
+	if (!v || !out)
+		return false;
+	if (v->type == EX_INT) {
+		*out = v->i;
+		return true;
 	}
-EX_NUMERIC_GETTERS(integer, int, EX_INT, i)
-EX_NUMERIC_GETTERS(floating, float, EX_FLOAT, f)
-#undef EX_NUMERIC_GETTERS
+	if (v->type == EX_FLOAT) {
+		double d = (double)v->f;
+		if (isfinite(d) && d >= (double)INT_MIN && d <= (double)INT_MAX) {
+			*out = (int)d;
+			return true;
+		}
+	}
+	return false;
+}
+
+static int int_value(struct ex_value *v, int fallback)
+{
+	int out;
+	return ex_value_to_int(v, &out) ? out : fallback;
+}
+
+static float float_value(struct ex_value *v, float fallback)
+{
+	if (!v)
+		return fallback;
+	if (v->type == EX_FLOAT)
+		return v->f;
+	if (v->type == EX_INT)
+		return (float)v->i;
+	return fallback;
+}
+
+static int mainex_integer(struct string *name, int fallback, int id)
+{
+	return int_value(value(name, id), fallback);
+}
 
 static int mainex_ainteger(struct string *name, int index, int fallback, int id)
 {
-	struct ex_value *v = avalue(name, index, id);
-	return v && v->type == EX_INT ? v->i : fallback;
+	return int_value(avalue(name, index, id), fallback);
+}
+
+static int mainex_a2integer(struct string *name, int row, int col, int fallback, int id)
+{
+	return int_value(a2value(name, row, col, id), fallback);
+}
+
+static float mainex_floating(struct string *name, float fallback, int id)
+{
+	return float_value(value(name, id), fallback);
 }
 
 static float mainex_afloating(struct string *name, int index, float fallback, int id)
 {
-	struct ex_value *v = avalue(name, index, id);
-	if (v && (game_okusama || game_haharanman) && v->type == EX_INT)
-		return (float)v->i;
-	return v && v->type == EX_FLOAT ? v->f : fallback;
+	return float_value(avalue(name, index, id), fallback);
+}
+
+static float mainex_a2floating(struct string *name, int row, int col, float fallback, int id)
+{
+	return float_value(a2value(name, row, col, id), fallback);
 }
 
 static struct string *string_value(struct ex_value *v, struct string *fallback)
@@ -553,8 +598,8 @@ static bool mainex_save(struct page **out)
 		}
 	}
 
-	struct ain_type type = { .data = AIN_INT, .struc = -1 };
-	struct page *page = v12_array_new(&type, nr_ints, false);
+	union vm_value dim = { .i = nr_ints };
+	struct page *page = alloc_array(1, &dim, AIN_ARRAY_INT, -1, false);
 	for (int i = 0; i < nr_ints; i++)
 		page->values[i].i = LittleEndian_getDW(buf, i * 4);
 	free(buf);
@@ -648,23 +693,43 @@ static bool mainex_load(struct page **in)
 
 static struct string *child_name_cstr(struct ex *ex, const char *path, bool leaf, int target, int *count)
 {
-	*count = 0;
-	if (!ex || !path) return NULL;
+	if (count)
+		*count = 0;
+	if (!ex || !path)
+		return NULL;
+	if (target < 0 && !count)
+		return NULL;
+	int n = 0;
 	struct string *found = NULL;
-	if (!*path) {
+	if (!*path || (path[0] == '.' && !path[1])) {
 		for (unsigned i = 0; i < ex->nr_blocks; i++) {
-			if ((ex->blocks[i].val.type != EX_TREE) != leaf) continue;
-			if ((*count)++ == target) found = ex->blocks[i].name;
+			if ((ex->blocks[i].val.type != EX_TREE) != leaf)
+				continue;
+			if (n++ == target) {
+				found = ex->blocks[i].name;
+				if (!count)
+					return found;
+			}
 		}
+		if (count)
+			*count = n;
 		return found;
 	}
 	struct ex_value *v = ex_get(ex, path);
-	if (!v || v->type != EX_TREE || v->tree->is_leaf) return NULL;
+	if (!v || v->type != EX_TREE || v->tree->is_leaf)
+		return NULL;
 	for (unsigned i = 0; i < v->tree->nr_children; i++) {
 		struct ex_tree *node = &v->tree->children[i];
-		if (node->is_leaf != leaf) continue;
-		if ((*count)++ == target) found = leaf ? node->leaf.name : node->name;
+		if (node->is_leaf != leaf)
+			continue;
+		if (n++ == target) {
+			found = leaf ? node->leaf.name : node->name;
+			if (!count)
+				return found;
+		}
 	}
+	if (count)
+		*count = n;
 	return found;
 }
 
@@ -687,8 +752,7 @@ static bool get_name(struct string *path, int index, struct string **out, int id
 	const char *subpath = "";
 	if (!resolve_ex(path, id, &ex, &subpath))
 		return false;
-	int count;
-	struct string *name = child_name_cstr(ex, subpath, leaf, index, &count);
+	struct string *name = child_name_cstr(ex, subpath, leaf, index, NULL);
 	if (!name) return false;
 	if (*out)
 		free_string(*out);
@@ -701,16 +765,50 @@ static bool name_list(struct string *path, struct page **out, int id, bool leaf)
 	struct ex *ex = NULL;
 	const char *subpath = "";
 	if (!out || !resolve_ex(path, id, &ex, &subpath)) return false;
-	int count;
-	child_name_cstr(ex, subpath, leaf, -1, &count);
+
+	struct ex_tree *tree = NULL;
+	int count = 0;
+	bool is_root = !*subpath || (subpath[0] == '.' && !subpath[1]);
+	if (is_root) {
+		for (unsigned i = 0; i < ex->nr_blocks; i++) {
+			if ((ex->blocks[i].val.type != EX_TREE) == leaf)
+				count++;
+		}
+	} else {
+		struct ex_value *v = ex_get(ex, subpath);
+		if (v && v->type == EX_TREE && !v->tree->is_leaf) {
+			tree = v->tree;
+			for (unsigned i = 0; i < tree->nr_children; i++) {
+				if (tree->children[i].is_leaf == leaf)
+					count++;
+			}
+		}
+	}
+
 	union vm_value dim = { .i = count };
 	struct page *page = alloc_array(1, &dim, AIN_ARRAY_STRING, -1, false);
-	for (int i = 0; i < count; i++) {
-		int unused;
-		struct string *s = child_name_cstr(ex, subpath, leaf, i, &unused);
-		int slot = page->values[i].i;
-		free_string(heap[slot].s);
-		heap[slot].s = s ? string_dup(s) : string_ref(&EMPTY_STRING);
+	if (count > 0) {
+		int idx = 0;
+		if (is_root) {
+			for (unsigned i = 0; i < ex->nr_blocks; i++) {
+				if ((ex->blocks[i].val.type != EX_TREE) != leaf)
+					continue;
+				struct string *s = ex->blocks[i].name;
+				int slot = page->values[idx++].i;
+				free_string(heap[slot].s);
+				heap[slot].s = s ? string_dup(s) : string_ref(&EMPTY_STRING);
+			}
+		} else if (tree) {
+			for (unsigned i = 0; i < tree->nr_children; i++) {
+				struct ex_tree *node = &tree->children[i];
+				if (node->is_leaf != leaf)
+					continue;
+				struct string *s = leaf ? node->leaf.name : node->name;
+				int slot = page->values[idx++].i;
+				free_string(heap[slot].s);
+				heap[slot].s = s ? string_dup(s) : string_ref(&EMPTY_STRING);
+			}
+		}
 	}
 	if (*out) { delete_page_vars(*out); free_page(*out); }
 	*out = page;
@@ -732,8 +830,8 @@ static bool mainex_format_names(struct string *name, struct page **out, int id)
 	if (!v || v->type != EX_TABLE || !v->t)
 		return false;
 	int count = (int)v->t->nr_fields;
-	struct ain_type type = { .data = AIN_STRING, .struc = -1 };
-	struct page *page = v12_array_new(&type, count, false);
+	union vm_value dim = { .i = count };
+	struct page *page = alloc_array(1, &dim, AIN_ARRAY_STRING, -1, false);
 	for (int i = 0; i < count; i++) {
 		int slot = page->values[i].i;
 		free_string(heap[slot].s);
@@ -776,18 +874,22 @@ static struct ex_value *ra2value(struct string *name, int row, struct string *fi
 
 static bool out_int(struct ex_value *v, int *out)
 {
-	if (!out || !v || v->type != EX_INT)
-		return false;
-	*out = v->i;
-	return true;
+	return ex_value_to_int(v, out);
 }
 
 static bool out_float(struct ex_value *v, float *out)
 {
-	if (!out || !v || v->type != EX_FLOAT)
+	if (!out || !v)
 		return false;
-	*out = v->f;
-	return true;
+	if (v->type == EX_FLOAT) {
+		*out = v->f;
+		return true;
+	}
+	if (v->type == EX_INT) {
+		*out = (float)v->i;
+		return true;
+	}
+	return false;
 }
 
 static bool out_string(struct ex_value *v, struct string **out)

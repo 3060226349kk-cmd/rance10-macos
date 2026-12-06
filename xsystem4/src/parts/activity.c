@@ -605,7 +605,7 @@ static const char *const pact_key_aliases[][PACT_KEY_ALIAS_COLS] = {
 	{ "光标选中效果音", "オンカーソル効果音", "オンカーソル音效", "オン光标效果音", NULL, NULL },
 	{ "点击效果音", "クリック効果音", "クリック音效", NULL, NULL, NULL },
 	{ "消息窗口表示連動", "メッセージウィンドウ表示連動", "文本窗口表示连动", "文本内容窗口显示連動", NULL, NULL },
-	{ "信息窗口視覚效果連動", "メッセージウィンドウ視覚効果連動", "文本窗口视觉效果连动", "文本内容窗口視覚效果連動", NULL, NULL },
+	{ "信息窗口視覚效果連動", "メッセージウィンドウ視覚効果連動", "文本窗口视觉效果连动", "文本内容窗口視覚效果連動", "消息窗口视觉效果连动", "信息窗口视觉效果连动", NULL, NULL },
 	{ "按钮の色", "ボタンの色", NULL, NULL, NULL, NULL },
 	{ "字体类型", "フォントタイプ", NULL, NULL, NULL, NULL },
 	{ "字体尺寸", "フォント尺寸", "フォントサイズ", NULL, NULL, NULL },
@@ -697,9 +697,9 @@ static const char *const pact_key_aliases[][PACT_KEY_ALIAS_COLS] = {
 
 typedef void *(*pact_lookup_fn)(void *ctx, const char *key);
 
-static void *pact_lookup_alias_once(void *ctx, pact_lookup_fn lookup, const char *key)
+static void *pact_lookup_alias_once(void *ctx, pact_lookup_fn lookup, const char *key, bool gbk)
 {
-	void *res = lookup(ctx, parts_utf8_to_cjk_literal(key));
+	void *res = lookup(ctx, parts_utf8_to_cjk_literal_enc(key, gbk));
 	if (res)
 		return res;
 	for (size_t i = 0; i < sizeof(pact_key_aliases) / sizeof(pact_key_aliases[0]); i++) {
@@ -715,7 +715,7 @@ static void *pact_lookup_alias_once(void *ctx, pact_lookup_fn lookup, const char
 		for (size_t k = 0; k < PACT_KEY_ALIAS_COLS && pact_key_aliases[i][k]; k++) {
 			if (!strcmp(pact_key_aliases[i][k], key))
 				continue;
-			res = lookup(ctx, parts_utf8_to_cjk_literal(pact_key_aliases[i][k]));
+			res = lookup(ctx, parts_utf8_to_cjk_literal_enc(pact_key_aliases[i][k], gbk));
 			if (res)
 				return res;
 		}
@@ -725,12 +725,10 @@ static void *pact_lookup_alias_once(void *ctx, pact_lookup_fn lookup, const char
 
 static void *pact_lookup_alias(void *ctx, pact_lookup_fn lookup, const char *key)
 {
-	void *res = pact_lookup_alias_once(ctx, lookup, key);
+	void *res = pact_lookup_alias_once(ctx, lookup, key, sys4_text_is_gbk);
 	if (!res && sys4_text_is_gbk) {
 		// Some GBK-translated titles keep parts of their PACT trees in Shift-JIS.
-		sys4_set_text_gbk(false);
-		res = pact_lookup_alias_once(ctx, lookup, key);
-		sys4_set_text_gbk(true);
+		res = pact_lookup_alias_once(ctx, lookup, key, false);
 	}
 	return res;
 }
@@ -812,10 +810,8 @@ static struct string *pact_ui_text(struct ex_tree *tree, const char *key)
 	}
 	if (!has_non_ascii)
 		return string_ref(s);
-	sys4_set_text_gbk(false);
-	char *utf = sjis2utf(s->text, s->size);
-	sys4_set_text_gbk(true);
-	char *gbk = utf2sjis(utf, strlen(utf));
+	char *utf = cjk2utf(s->text, s->size, false);
+	char *gbk = utf2cjk(utf, strlen(utf), true);
 	free(utf);
 	struct string *out = make_string(gbk, strlen(gbk));
 	free(gbk);
@@ -966,9 +962,7 @@ static char *read_pact_kind(struct ex_tree *tree)
 	if (v->type == EX_STRING) {
 		char *u = sjis2utf(v->s->text, v->s->size);
 		if (sys4_text_is_gbk && !is_known_pact_kind_utf8(u)) {
-			sys4_set_text_gbk(false);
-			char *alt = sjis2utf(v->s->text, v->s->size);
-			sys4_set_text_gbk(true);
+			char *alt = cjk2utf(v->s->text, v->s->size, false);
 			if (is_known_pact_kind_utf8(alt)) {
 				free(u);
 				return alt;
@@ -1755,13 +1749,25 @@ static size_t pact_build_candidates(const char *orig, char *out[5], char *scratc
 	return n;
 }
 
+static struct hash_table *pact_miss_table = NULL;
+static size_t nr_pact_misses = 0;
+static int has_asra_dir = -1;
+static int has_config_dir = -1;
+
+void parts_activity_end_session(void)
+{
+	PE_ReleaseActivities();
+	if (pact_miss_table) {
+		ht_free(pact_miss_table);
+		pact_miss_table = NULL;
+	}
+	nr_pact_misses = 0;
+	has_asra_dir = -1;
+	has_config_dir = -1;
+}
+
 static bool pact_lookup_asset(const char *orig, struct archive_data **data_out, char **fs_path_out)
 {
-	static struct hash_table *pact_miss_table = NULL;
-	static size_t nr_pact_misses = 0;
-	static int has_asra_dir = -1;
-	static int has_config_dir = -1;
-
 	if (data_out)
 		*data_out = NULL;
 	if (fs_path_out)
@@ -2817,10 +2823,8 @@ bool PE_ReadActivityFile(struct string *name, struct string *file, bool edit)
 	bool prev_sjis_under_gbk = current_pact_sjis_under_gbk;
 	current_pact_sjis_under_gbk = false;
 	if (sys4_text_is_gbk) {
-		const char *gbk_act = parts_utf8_to_cjk_literal("アクティビティ");
-		sys4_set_text_gbk(false);
-		const char *sjis_act = parts_utf8_to_cjk_literal("アクティビティ");
-		sys4_set_text_gbk(true);
+		const char *gbk_act = parts_utf8_to_cjk_literal_enc("アクティビティ", true);
+		const char *sjis_act = parts_utf8_to_cjk_literal_enc("アクティビティ", false);
 		bool has_gbk_act = false, has_sjis_act = false;
 		for (unsigned i = 0; i < ex->nr_blocks; i++) {
 			if (!strcmp(ex->blocks[i].name->text, gbk_act))
@@ -3074,17 +3078,19 @@ void parts_activities_reconcile_legacy(void)
 	if (cwrap_s < 0 || cparts_s < 0)
 		return;
 	for (size_t i = 1; i < heap_size; i++) {
+		if (heap[i].ref <= 0 || heap[i].type != VM_PAGE || !heap[i].page)
+			continue;
 		struct page *pg = heap[i].page;
-		if (!pg || pg->type != STRUCT_PAGE || pg->index != cwrap_s || pg->nr_vars < 4)
+		if (pg->type != STRUCT_PAGE || pg->index != cwrap_s || pg->nr_vars < 4)
 			continue;
 		int h_slot = pg->values[2].i;
-		if (h_slot <= 0 || (size_t)h_slot >= heap_size || !heap[h_slot].s || heap[h_slot].s->size <= 0)
+		if (!string_index_valid(h_slot) || !heap[h_slot].s || heap[h_slot].s->size <= 0)
 			continue;
 		struct string *handle = heap[h_slot].s;
 		if (find_activity(handle))
 			continue;
 		int r_slot = pg->values[3].i;
-		if (r_slot <= 0 || (size_t)r_slot >= heap_size || !heap[r_slot].page)
+		if (!page_index_valid(r_slot) || !heap[r_slot].page)
 			continue;
 		struct page *rpg = heap[r_slot].page;
 		if (rpg->type != STRUCT_PAGE || rpg->index != cparts_s || rpg->nr_vars < 2)

@@ -50,27 +50,28 @@ A different hash does not mean the port will fail; it only means that version is
 GAME_DIR="/path/to/Rance10" macos/build-app.sh
 ```
 
-- This produces `~/Applications/兰斯10.app`. Set `APP_OUT_DIR` to put it elsewhere. An existing app of the same name in that folder is replaced.
-- The first build downloads and compiles every dependency, which takes a few minutes. Later builds only relink the shell; pass `--rebuild-native` to force an engine rebuild.
+- This produces `~/Applications/兰斯10.app`. Set `APP_OUT_DIR` to put it elsewhere. The bundle is strictly codesign-verified in a temporary directory before atomic install, moving any existing bundle to `~/.Trash` as a rollback copy.
+- The first build downloads and compiles every dependency, which takes a few minutes. Subsequent runs automatically detect C/ObjC engine source changes; pass `--rebuild-native` to force an engine rebuild.
 - `GAME_DIR` is used to extract the icon from `Rance10.exe` and to bundle the full-recollection saves (below). You can build without it: the icon then falls back to AliceHub's, and the app asks for the game folder on first launch.
-- Full-recollection saves: if the game folder contains `补丁/rance10全回想存档/SaveData` (shipped with the Chinese patch), the build bundles those saves so you can import them from the menu.
+- Full-recollection saves: if the game folder contains `补丁/rance10全回想存档/SaveData` (shipped with the Chinese patch), the build packages only the 9 global unlock files on a strict whitelist (never progress slots or config files) for backup-protected menu import.
 
 ## Running
 
-- On first launch, if the game is not in the default location (`~/Projects/Rance10_CN`), a dialog asks for the game's root folder (the one containing `Rance10.ain`). The choice is remembered.
-- Saves, settings and logs: `~/Library/Application Support/Rance10/`.
-- On high-refresh-rate screens the game is paced at a steady 60 fps.
+- On first launch, if the game is not in the default location (`~/Projects/Gal/Rance/Rance10_CN`), a dialog asks for the game's root folder (the one containing `Rance10.ain`). The choice is remembered.
+- Saves, settings and logs: `~/Library/Application Support/Rance10/`. All engine and HLL writes stay strictly inside the save directory and use atomic `tmp → fflush → fsync → rename` + parent-dir `fsync` commits without ever touching the game folder.
+- Per-screen refresh-rate awareness locks >60 Hz ProMotion panels to a steady 60 fps (protected against imported PC `GameConfig.asd` disabling VSync) while keeping 60 Hz panels on native VSync. OP movies can be skipped with a single click, Return, Space, or Esc; two-finger trackpad scrolling accumulates precise deltas.
 - Menus (in Simplified Chinese):
-  - 显示与缩放 (Display & Scaling): full screen, window sizes, UI font and scrollbar scaling, Retina 2× text supersampling (off by default, applies after a restart), lossless screenshots
-  - 修改器 (Modifier): the live in-game modifier panel (⌘M), clear all locks
-  - 存档与帮助 (Saves & Help): save and card editor, save backups, importing PC saves, importing the full-recollection saves, the digital manual, the engine log, choosing the game folder again
+  - 编辑 (Edit): Undo/Cut/Copy/Paste/Select All supporting `⌘V` paste into in-game text fields and safe multi-byte CJK backspace
+  - 显示与缩放 (Display & Scaling): single full-screen entry (`⌃⌘F`, notch-safe), window size presets (including `1920×1080` and `⌘0` fit desktop), UI font and scrollbar scaling, Retina 2× text supersampling (off by default, applies after a restart), lossless screenshots (`⇧⌘S`, yielding `⌘S` to the save editor)
+  - 修改器 (Modifier): live in-game modifier panel (`⌘M`; Minimize moved to `⌥⌘M`), clear all locks
+  - 存档与帮助 (Saves & Help): save & NG+ global editor (`⇧⌘E` toggle; includes 22 global NG+ fields, `allStatusPer`, 4-nation arrays, natural slot sorting), verified ZIP save backups, PC save import (auto-detecting `SaveData`), whitelist full-recollection import (protected against stale-RAM overwrite on quit), keyboard/trackpad guide, digital manual, engine log, choosing the game folder again
 
 ## Differences from upstream
 
-The first commit of this repository holds the files the macOS build uses from AliceHub `2816340`, unmodified (upstream's CI configuration left out). Every later commit is this port's work, done in November 2026:
+The initial commit holds the files used by the macOS build from AliceHub `2816340` unmodified (omitting upstream CI config). Subsequent commits merge upstream AliceHub through `0353203` (PRs #191–#207, including native Windows PC save support across System 4.0–4.3) and layer this macOS port's changes on top:
 
-- added `macos/`: the engine's macOS platform layer, the build scripts and the *Rance 10* app shell
-- changed 22 files in `xsystem4/`: macOS build options, Retina 2× supersampled rendering with a glyph cache, font rendering, screenshots, the modifier interface and more
+- added `macos/`: the macOS platform layer, atomic build scripts, and the *Rance 10* AppKit/SwiftUI shell (menus, live modifier, save & NG+ editor)
+- changed `xsystem4/`: macOS build & per-screen 60 fps pacing, Retina 2× supersampling & glyph cache, atomic save writes & read-only game dir isolation, focus/dialog key clearing & background save flush, trackpad wheel accumulator, CJK paste/width truncation, modifier hooks, and more
 
 To see every change: `git diff $(git rev-list --max-parents=0 HEAD) HEAD`
 

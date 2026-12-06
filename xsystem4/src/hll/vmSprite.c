@@ -27,6 +27,7 @@
 #include "scene.h"
 #include "vm/page.h"
 #include "vmSurface.h"
+#include "vm.h"
 
 struct child_surface {
 	int surface;
@@ -80,7 +81,7 @@ static void vm_sprite_dirty(struct vm_sprite *sp)
 
 static void update_animation(void)
 {
-	uint64_t now = SDL_GetTicks64();
+	uint64_t now = vm_time64();
 
 	for (int id = id_pool_get_first(&pool); id >= 0; id = id_pool_get_next(&pool, id)) {
 		struct vm_sprite *sp = id_pool_get(&pool, id);
@@ -90,6 +91,8 @@ static void update_animation(void)
 			sp->anime->current_frame = 0;
 			continue;
 		}
+		if (sp->anime->total_frame_time <= 0)
+			continue;
 		int t = (now - sp->anime->time_origin) % sp->anime->total_frame_time;
 		int frame;
 		for (frame = 0; t >= sp->anime->frame_times[frame]; frame++)
@@ -104,6 +107,8 @@ static void update_animation(void)
 static void render_surface(int surface, int type, int current, Rectangle *rect, Point *pos)
 {
 	struct vm_surface *sf = vm_surface_get(surface);
+	if (!sf)
+		return;
 	Texture *src = &sf->texture;
 	Texture *dst = gfx_main_surface();
 	int sx = 0;
@@ -112,9 +117,13 @@ static void render_surface(int surface, int type, int current, Rectangle *rect, 
 	int dy = rect->y + (pos ? pos->y : 0);
 	int w = pos ? src->w : rect->w;
 	int h = pos ? src->h : rect->h;
+	if (w <= 0 || h <= 0)
+		return;
 
 	if (current) {
 		int col = sf->w / w;
+		if (col <= 0)
+			return;
 		sx = current % col * w;
 		sy = current / col * h;
 	}
@@ -293,7 +302,7 @@ static int vmSprite_SetCurrent(int sprite, int current)
 	if (sp->current != current) {
 		sp->current = current;
 		if (sp->anime) {
-			sp->anime->time_origin = SDL_GetTicks64();
+			sp->anime->time_origin = vm_time64();
 		}
 		vm_sprite_dirty(sp);
 	}
@@ -398,7 +407,7 @@ static int vmSprite_SetAnime(int sprite, int frame_s, int frame_e, struct page *
 	a->frame_e = frame_e;
 	a->nr_frames = nr_frames;
 	a->current_frame = 0;
-	a->time_origin = SDL_GetTicks64();
+	a->time_origin = vm_time64();
 	a->total_frame_time = 0;
 	for (int i = 0; i < a->nr_frames; i++) {
 		a->total_frame_time += a->frame_times[i] = array->values[i].i;
@@ -474,7 +483,7 @@ static void vmSprite_DrawEffect(int effect, int time)
 
 	if (SDL_RectEmpty(&dirty_rect))
 		return;
-	uint64_t start = SDL_GetTicks64();
+	uint64_t start = vm_time64();
 	Texture *screen = gfx_main_surface();
 	Texture base, src;
 	gfx_init_texture_blank(&src, dirty_rect.w, dirty_rect.h);
@@ -482,10 +491,10 @@ static void vmSprite_DrawEffect(int effect, int time)
 	scene_render();
 	gfx_copy_main_surface(&base);
 
-	uint64_t t = SDL_GetTicks64() - start;
+	uint64_t t = vm_time64() - start;
 	float cx = dirty_rect.x + dirty_rect.w / 2.0f;
 	float cy = dirty_rect.y + dirty_rect.h / 2.0f;
-	while (t < time) {
+	while (t < (uint64_t)time) {
 		float rate = (float)t / time;
 
 		gfx_clear();
@@ -493,10 +502,10 @@ static void vmSprite_DrawEffect(int effect, int time)
 		gfx_copy_rot_zoom2(screen, cx, cy, &src, src.w / 2.0f, src.h / 2.0f, rate * -360, 1.0f - rate);
 		gfx_swap();
 
-		uint64_t t2 = SDL_GetTicks64() - start;
+		uint64_t t2 = vm_time64() - start;
 		if (t2 < t + 16) {
-			gfx_android_delay(t + 16 - t2);
-			t += 16;
+			vm_sleep((int)(t + 16 - t2));
+			t = vm_time64() - start;
 		} else {
 			t = t2;
 		}

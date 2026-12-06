@@ -156,6 +156,8 @@ int main(void) {{
     // 4. Haharanman: v14 + "83h2mjr" -> 1280x720 + version token
     struct ain *haha = ain_new(14, 0);
     ain_add_string(haha, "83h2mjr");
+    ain_add_global(haha, "g_cGameParam");
+    ain_add_global(haha, "g_cHeroParam");
     config.game_name = strdup("Haharanman");
     config.view_width = 800;
     config.view_height = 600;
@@ -246,6 +248,7 @@ int main(void) {{
 struct config config;
 bool game_rance10 = false;
 bool game_dohnadohna = false;
+bool game_maman = false;
 bool game_evenicle2 = false;
 bool game_rance03 = false;
 bool game_ixseal = false;
@@ -639,6 +642,8 @@ bool PE_SetText(int a, struct string *b, int c) {{
     return true;
 }}
 void PE_SetTextBoxText(int a, struct string *b) {{}}
+void PE_SetTextBoxReadOnly(int a, bool b) {{}}
+void PE_SetTextBoxMaxTextLength(int a, int b) {{}}
 bool PE_SetTextCharSpace(int a, int b, int c) {{ return true; }}
 bool PE_SetTextLineSpace(int a, int b, int c) {{ return true; }}
 bool PE_SetVGaugeRate(int a, float b, float c, int d) {{ return true; }}
@@ -887,7 +892,7 @@ const char *display_utf0(const char *s) {{ return s ? s : ""; }}
 struct cg *cg_load_data(struct archive_data *dfile) {{ (void)dfile; return NULL; }}
 struct cg *cg_load_file(const char *filename) {{ (void)filename; return NULL; }}
 struct archive;
-void cg_set_base_loader_by_name(struct cg *(*fn)(const char *)) {{ (void)fn; }}
+void cg_set_base_loader_by_name(struct cg *(*fn)(struct archive *, const char *)) {{ (void)fn; }}
 void cg_set_base_loader_by_id(struct cg *(*fn)(struct archive *, int)) {{ (void)fn; }}
 bool cg_get_metrics_data(struct archive_data *dfile, struct cg_metrics *dst) {{ (void)dfile; (void)dst; return false; }}
 bool cg_get_metrics_file(const char *filename, struct cg_metrics *dst) {{ (void)filename; (void)dst; return false; }}

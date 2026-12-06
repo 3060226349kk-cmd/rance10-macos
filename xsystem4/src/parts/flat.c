@@ -147,26 +147,95 @@ void parts_flat_layer_state_free(struct flat_layer_state *s)
 	free(s);
 }
 
+#ifdef __SWITCH__
+#define PARTS_FLAT_IDLE_CACHE_MAX 16
+#define PARTS_FLAT_IDLE_VRAM_DEFAULT (32u * 1024u * 1024u)
+#else
 #define PARTS_FLAT_IDLE_CACHE_MAX 64
+#define PARTS_FLAT_IDLE_VRAM_DEFAULT SIZE_MAX
+#endif
 
-struct parts_flat_asset {
-	char *name;
-	size_t name_len;
-	int ref;
-	struct flat *flat;
-	size_t nr_libraries;
-	Texture *base_textures;
-	struct flat_stop_motion_frames *stop_motion_frames;
-	int end_frame;
-	int width;
-	int height;
-	struct parts_flat_asset *prev;
-	struct parts_flat_asset *next;
+#define EMITTER_SPAWN_CACHE_SIZE 128
+
+struct flat_emitter_cached_particle {
+	float overall_b, overall_e;
+	float sx_b, sx_e;
+	float sy_b, sy_e;
+	vec3 rot_b;
+	vec3 rot_e;
+	vec3 create_pos;
+	vec2 dir;
+	float move_rand_factor;
+	float align_angle;
+	bool has_bezier;
+	float bezier_cum_len[65];
+	float bezier_total_len;
+	float bezier_end_disp;
 };
+
+struct flat_emitter_spawn_cache_slot {
+	uint64_t gen;
+	const struct flat_emitter *em;
+	int birth_frame;
+	int count;
+	int fps;
+	float pixels_per_meter;
+	vec2 parent_vel;
+	vec2 fixed_track_pos;
+	int nr_particles;
+	int cap_particles;
+	struct flat_emitter_cached_particle *particles;
+};
+
+static struct flat_emitter_spawn_cache_slot emitter_spawn_cache[EMITTER_SPAWN_CACHE_SIZE];
+static uint64_t emitter_spawn_cache_gen = 1;
+
+static void emitter_spawn_cache_invalidate(void)
+{
+	emitter_spawn_cache_gen++;
+}
+
+static void emitter_spawn_cache_free_all(void)
+{
+	emitter_spawn_cache_gen++;
+	for (int i = 0; i < EMITTER_SPAWN_CACHE_SIZE; i++) {
+		free(emitter_spawn_cache[i].particles);
+		emitter_spawn_cache[i].particles = NULL;
+		emitter_spawn_cache[i].cap_particles = 0;
+		emitter_spawn_cache[i].nr_particles = 0;
+		emitter_spawn_cache[i].gen = 0;
+	}
+}
 
 static struct parts_flat_asset *flat_asset_head = NULL;
 static struct parts_flat_asset *flat_asset_tail = NULL;
 static int flat_asset_idle_count = 0;
+static int flat_asset_idle_max = PARTS_FLAT_IDLE_CACHE_MAX;
+static size_t flat_asset_idle_vram_bytes = 0;
+static size_t flat_asset_idle_vram_budget = PARTS_FLAT_IDLE_VRAM_DEFAULT;
+
+static size_t flat_asset_compute_vram_bytes(const struct parts_flat_asset *a)
+{
+	if (!a)
+		return 0;
+	size_t total = 0;
+	if (a->talt_atlases) {
+		for (size_t i = 0; i < a->nr_talt_atlases; i++) {
+			if (a->talt_atlases[i].handle && a->talt_atlases[i].w > 0 && a->talt_atlases[i].h > 0)
+				total += (size_t)a->talt_atlases[i].w * (size_t)a->talt_atlases[i].h * 4u;
+		}
+	}
+	if (a->base_textures) {
+		for (size_t i = 0; i < a->nr_libraries; i++) {
+			if ((!a->base_atlas_idx || a->base_atlas_idx[i] < 0) &&
+					a->base_textures[i].handle &&
+					a->base_textures[i].w > 0 && a->base_textures[i].h > 0) {
+				total += (size_t)a->base_textures[i].w * (size_t)a->base_textures[i].h * 4u;
+			}
+		}
+	}
+	return total;
+}
 
 static void flat_asset_unlink(struct parts_flat_asset *a)
 {
@@ -181,16 +250,45 @@ static void flat_asset_unlink(struct parts_flat_asset *a)
 	a->prev = a->next = NULL;
 }
 
+static void flat_asset_destroy(struct parts_flat_asset *a);
+
 static void parts_flat_on_gl_reset(void *user)
 {
 	(void)user;
-	for (struct parts_flat_asset *a = flat_asset_head; a; a = a->next) {
-		if (!a->base_textures)
-			continue;
-		for (size_t i = 0; i < a->nr_libraries; i++) {
-			if (a->base_textures[i].handle)
-				gfx_remap_texture(&a->base_textures[i]);
+	struct parts_flat_asset *a = flat_asset_head;
+	while (a) {
+		struct parts_flat_asset *next = a->next;
+		bool any_remap_failed = false;
+		for (size_t i = 0; i < a->nr_talt_atlases; i++) {
+			if (a->talt_atlases[i].handle &&
+					(!gfx_remap_texture(&a->talt_atlases[i]) || !a->talt_atlases[i].handle)) {
+				any_remap_failed = true;
+			}
 		}
+		if (a->base_textures) {
+			for (size_t i = 0; i < a->nr_libraries; i++) {
+				if (a->base_atlas_idx && a->base_atlas_idx[i] >= 0) {
+					int aidx = a->base_atlas_idx[i];
+					if ((size_t)aidx < a->nr_talt_atlases) {
+						a->base_textures[i].handle = a->talt_atlases[aidx].handle;
+						a->base_textures[i].ctx_gen = a->talt_atlases[aidx].ctx_gen;
+					}
+				} else if (a->base_textures[i].handle &&
+						(!gfx_remap_texture(&a->base_textures[i]) || !a->base_textures[i].handle)) {
+					any_remap_failed = true;
+				}
+			}
+		}
+		if (a->ref == 0 && any_remap_failed) {
+			flat_asset_unlink(a);
+			flat_asset_idle_count--;
+			if (flat_asset_idle_vram_bytes >= a->vram_bytes)
+				flat_asset_idle_vram_bytes -= a->vram_bytes;
+			else
+				flat_asset_idle_vram_bytes = 0;
+			flat_asset_destroy(a);
+		}
+		a = next;
 	}
 }
 
@@ -209,38 +307,83 @@ static void flat_asset_push_front(struct parts_flat_asset *a)
 static void flat_asset_destroy(struct parts_flat_asset *a)
 {
 	if (a->base_textures) {
-		for (size_t i = 0; i < a->nr_libraries; i++)
-			gfx_delete_texture(&a->base_textures[i]);
+		for (size_t i = 0; i < a->nr_libraries; i++) {
+			if (!a->base_atlas_idx || a->base_atlas_idx[i] < 0)
+				gfx_delete_texture(&a->base_textures[i]);
+		}
 		free(a->base_textures);
+	}
+	free(a->base_rects);
+	free(a->base_atlas_idx);
+	if (a->talt_atlases) {
+		for (size_t i = 0; i < a->nr_talt_atlases; i++)
+			gfx_delete_texture(&a->talt_atlases[i]);
+		free(a->talt_atlases);
 	}
 	if (a->stop_motion_frames) {
 		for (size_t i = 0; i < a->nr_libraries; i++)
 			free(a->stop_motion_frames[i].lib_indices);
 		free(a->stop_motion_frames);
 	}
-	if (a->flat)
+	free(a->root_timeline_lib_idx);
+	if (a->lib_timeline_lib_idx) {
+		for (size_t i = 0; i < a->nr_libraries; i++)
+			free(a->lib_timeline_lib_idx[i]);
+		free(a->lib_timeline_lib_idx);
+	}
+	free(a->emitter_cg_lib_idx);
+	if (a->flat) {
+		emitter_spawn_cache_invalidate();
 		flat_free(a->flat);
+	}
 	free(a->name);
 	free(a);
 }
 
-static void flat_asset_evict_idle(int max_idle)
+static void flat_asset_evict_idle(int max_idle, size_t max_vram_bytes)
 {
+	bool evicted = false;
 	struct parts_flat_asset *a = flat_asset_tail;
-	while (a && flat_asset_idle_count > max_idle) {
+	while (a && (flat_asset_idle_count > max_idle || flat_asset_idle_vram_bytes > max_vram_bytes)) {
 		struct parts_flat_asset *prev = a->prev;
 		if (a->ref == 0) {
 			flat_asset_unlink(a);
 			flat_asset_idle_count--;
+			if (flat_asset_idle_vram_bytes >= a->vram_bytes)
+				flat_asset_idle_vram_bytes -= a->vram_bytes;
+			else
+				flat_asset_idle_vram_bytes = 0;
 			flat_asset_destroy(a);
+			evicted = true;
 		}
 		a = prev;
 	}
+#ifdef __SWITCH__
+	if (evicted)
+		emitter_spawn_cache_free_all();
+#else
+	(void)evicted;
+#endif
 }
 
 void parts_flat_cache_clear(void)
 {
-	flat_asset_evict_idle(0);
+	emitter_spawn_cache_free_all();
+	flat_asset_evict_idle(0, 0);
+}
+
+void parts_flat_set_idle_limit(int max_idle)
+{
+	if (max_idle < 0)
+		max_idle = 0;
+	flat_asset_idle_max = max_idle;
+	flat_asset_evict_idle(flat_asset_idle_max, flat_asset_idle_vram_budget);
+}
+
+void parts_flat_set_idle_vram_budget(size_t max_bytes)
+{
+	flat_asset_idle_vram_budget = max_bytes;
+	flat_asset_evict_idle(flat_asset_idle_max, flat_asset_idle_vram_budget);
 }
 
 static void flat_asset_unref(struct parts_flat_asset *a)
@@ -251,7 +394,8 @@ static void flat_asset_unref(struct parts_flat_asset *a)
 	a->ref--;
 	if (a->ref == 0) {
 		flat_asset_idle_count++;
-		flat_asset_evict_idle(PARTS_FLAT_IDLE_CACHE_MAX);
+		flat_asset_idle_vram_bytes += a->vram_bytes;
+		flat_asset_evict_idle(flat_asset_idle_max, flat_asset_idle_vram_budget);
 	}
 }
 
@@ -278,8 +422,10 @@ void parts_flat_free(struct parts_flat *f)
 	if (f->asset) {
 		flat_asset_unref(f->asset);
 	} else {
-		if (f->flat)
+		if (f->flat) {
+			emitter_spawn_cache_invalidate();
 			flat_free(f->flat);
+		}
 		if (f->stop_motion_frames) {
 			for (size_t i = 0; i < f->nr_libraries; i++)
 				free(f->stop_motion_frames[i].lib_indices);
@@ -362,6 +508,7 @@ static bool flat_advance_layer(struct flat *fl,
 	int max_end_frame = max(0, flat_compute_max_frame(timelines, nr_timelines) - 1);
 	int prev_frame = state->current_frame;
 
+	int jump_guard = 0;
 	do {
 		int next_frame;
 		if (state->jump_target != -1) {
@@ -376,6 +523,10 @@ static bool flat_advance_layer(struct flat *fl,
 		state->current_frame = min(max(0, next_frame), max_end_frame);
 
 		flat_process_layer_scripts(state, timelines, nr_timelines);
+		if (state->jump_target != -1 && ++jump_guard >= 64) {
+			state->jump_target = -1;
+			break;
+		}
 	} while (state->jump_target != -1);
 
 	if (state->current_frame < prev_frame)
@@ -414,7 +565,9 @@ static bool flat_advance_children(struct flat *fl,
 			continue;
 		}
 
-		int lib_idx = parts_flat_find_library(fl, timelines[i].library_name->text);
+		int lib_idx = (key_stack && key_stack->timeline_lib_idx)
+				? key_stack->timeline_lib_idx[i]
+				: parts_flat_find_library(fl, timelines[i].library_name->text);
 		if (lib_idx < 0)
 			continue;
 		struct flat_library *lib = &fl->libraries[lib_idx];
@@ -460,10 +613,18 @@ static bool flat_advance_children(struct flat *fl,
 			key_stack->instances[d] = 0;
 			pushed = true;
 		}
+		const int *saved_tl_lib_idx = key_stack ? key_stack->timeline_lib_idx : NULL;
+		if (key_stack) {
+			key_stack->timeline_lib_idx = (key_stack->asset && key_stack->asset->lib_timeline_lib_idx
+					&& (size_t)lib_idx < key_stack->asset->nr_libraries)
+					? key_stack->asset->lib_timeline_lib_idx[lib_idx] : NULL;
+		}
 		if (flat_advance_layer(fl, state->children[i],
 				lib->timeline.timelines, lib->timeline.nr_timelines, key_stack)) {
 			changed = true;
 		}
+		if (key_stack)
+			key_stack->timeline_lib_idx = saved_tl_lib_idx;
 		if (pushed)
 			key_stack->count--;
 	}
@@ -541,18 +702,27 @@ int parts_flat_stop_motion_get_cg_lib(struct parts_flat *f, int sm_lib_idx, int 
 }
 
 // TALT stores named rectangles in shared images instead of individual LIBL CGs.
-// Materialize each rectangle as an owned texture so every renderer (including
-// stop motion and particles) can use the same library indices and dimensions.
-static void parts_flat_load_atlases(struct flat *flat, Texture *textures, size_t library_index)
+// Upload each TALT atlas once and reference its handle + UV sub-rect per library
+// entry, while preserving each entry's logical sub-rect dimensions and opacity.
+static void parts_flat_load_atlases(struct parts_flat_asset *a, size_t library_index)
 {
+	struct flat *flat = a->flat;
+	a->nr_talt_atlases = flat->nr_talt_entries;
+	if (a->nr_talt_atlases > 0)
+		a->talt_atlases = xcalloc(a->nr_talt_atlases, sizeof(Texture));
+
 	for (size_t i = 0; i < flat->nr_talt_entries; i++) {
 		struct talt_entry *entry = &flat->talt_entries[i];
+		if (entry->nr_meta == 0)
+			continue;
 		struct cg *atlas = NULL;
 		if (entry->off <= flat->data_size && entry->size >= 16
 				&& entry->size <= flat->data_size - entry->off)
 			atlas = cg_load_buffer(flat->data + entry->off, entry->size);
 		if (!atlas)
 			WARNING("flat: failed to load TALT image %zu", i);
+		else
+			gfx_init_texture_with_cg(&a->talt_atlases[i], atlas);
 		for (size_t j = 0; j < entry->nr_meta; j++, library_index++) {
 			struct talt_metadata *meta = &entry->metadata[j];
 			struct flat_library *lib = &flat->libraries[library_index];
@@ -566,7 +736,7 @@ static void parts_flat_load_atlases(struct flat *flat, Texture *textures, size_t
 			free_string(lib->name);
 			lib->name = make_string((char *)flat->data + meta->unknown1_off, meta->unknown1_size);
 			if (flat->elna.present) {
-				for (size_t k = 0; k < lib->name->size; k++)
+				for (size_t k = 0; k < (size_t)lib->name->size; k++)
 					lib->name->text[k] ^= 0x55;
 			}
 			if (!atlas)
@@ -578,17 +748,159 @@ static void parts_flat_load_atlases(struct flat *flat, Texture *textures, size_t
 				WARNING("flat: invalid TALT rectangle for '%s'", display_sjis0(lib->name->text));
 				continue;
 			}
-			uint8_t *pixels = xmalloc((size_t)w * h * 4);
-			for (uint32_t row = 0; row < h; row++) {
-				const uint8_t *source = (uint8_t *)atlas->pixels
-						+ ((size_t)(y + row) * atlas->metrics.w + x) * 4;
-				memcpy(pixels + (size_t)row * w * 4, source, (size_t)w * 4);
+			bool sub_opaque = !atlas->metrics.has_alpha;
+			if (!sub_opaque && atlas->pixels
+					&& (int)w >= config.view_width && (int)h >= config.view_height) {
+				sub_opaque = true;
+				for (uint32_t row = 0; row < h && sub_opaque; row++) {
+					const uint8_t *src_row = (const uint8_t *)atlas->pixels
+							+ ((size_t)(y + row) * atlas->metrics.w + x) * 4;
+					for (uint32_t col = 0; col < w; col++) {
+						if (src_row[col * 4 + 3] != 255) {
+							sub_opaque = false;
+							break;
+						}
+					}
+				}
 			}
-			gfx_init_texture_with_pixels(&textures[library_index], w, h, pixels);
-			free(pixels);
+			a->base_textures[library_index] = (Texture){
+				.handle = a->talt_atlases[i].handle,
+				.w = (int)w,
+				.h = (int)h,
+				.opaque = sub_opaque,
+				.ctx_gen = a->talt_atlases[i].ctx_gen,
+			};
+			a->base_rects[library_index] = (Rectangle){ (int)x, (int)y, (int)w, (int)h };
+			a->base_atlas_idx[library_index] = (int)i;
 		}
 		cg_free(atlas);
 	}
+}
+
+static uint32_t flat_str_hash(const char *text, size_t len)
+{
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < len; i++) {
+		h ^= (uint8_t)text[i];
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static int flat_lib_hash_find(const struct flat *fl, const int *buckets, size_t mask,
+		const struct string *name)
+{
+	if (!name || !buckets)
+		return -1;
+	size_t len = (size_t)name->size;
+	size_t slot = flat_str_hash(name->text, len) & mask;
+	for (;;) {
+		int idx = buckets[slot];
+		if (idx < 0)
+			return -1;
+		const struct string *cand = fl->libraries[idx].name;
+		if (cand && (size_t)cand->size == len && memcmp(cand->text, name->text, len) == 0)
+			return idx;
+		slot = (slot + 1) & mask;
+	}
+}
+
+static int *flat_resolve_timeline_array(const struct flat *fl,
+		const struct flat_timeline *timelines, size_t nr_timelines,
+		const int *buckets, size_t mask)
+{
+	if (nr_timelines == 0)
+		return NULL;
+	int *out = xmalloc(nr_timelines * sizeof(int));
+	for (size_t i = 0; i < nr_timelines; i++) {
+		if (timelines[i].type == FLAT_TIMELINE_GRAPHIC && timelines[i].library_name)
+			out[i] = flat_lib_hash_find(fl, buckets, mask, timelines[i].library_name);
+		else
+			out[i] = -1;
+	}
+	return out;
+}
+
+static void flat_build_lib_index_cache(struct parts_flat_asset *a)
+{
+	struct flat *fl = a->flat;
+	int *buckets = NULL;
+	size_t mask = 0;
+	if (fl->nr_libraries > 0) {
+		size_t cap = 16;
+		while (cap < fl->nr_libraries * 2)
+			cap <<= 1;
+		mask = cap - 1;
+		buckets = xmalloc(cap * sizeof(int));
+		for (size_t i = 0; i < cap; i++)
+			buckets[i] = -1;
+		for (size_t i = 0; i < fl->nr_libraries; i++) {
+			const struct string *name = fl->libraries[i].name;
+			if (!name)
+				continue;
+			size_t len = (size_t)name->size;
+			size_t slot = flat_str_hash(name->text, len) & mask;
+			for (;;) {
+				int existing = buckets[slot];
+				if (existing < 0) {
+					buckets[slot] = (int)i;
+					break;
+				}
+				const struct string *cand = fl->libraries[existing].name;
+				if (cand && (size_t)cand->size == len
+						&& memcmp(cand->text, name->text, len) == 0)
+					break; // preserve first-match semantics of parts_flat_find_library
+				slot = (slot + 1) & mask;
+			}
+		}
+	}
+
+	a->root_timeline_lib_idx = flat_resolve_timeline_array(
+			fl, fl->timelines, fl->nr_timelines, buckets, mask);
+	if (a->nr_libraries > 0) {
+		a->lib_timeline_lib_idx = xcalloc(a->nr_libraries, sizeof(int *));
+		a->emitter_cg_lib_idx = xmalloc(a->nr_libraries * sizeof(int));
+		for (size_t i = 0; i < a->nr_libraries; i++) {
+			a->emitter_cg_lib_idx[i] = -1;
+			if (fl->libraries[i].type == FLAT_LIB_TIMELINE) {
+				a->lib_timeline_lib_idx[i] = flat_resolve_timeline_array(
+						fl,
+						fl->libraries[i].timeline.timelines,
+						fl->libraries[i].timeline.nr_timelines,
+						buckets, mask);
+			} else if (fl->libraries[i].type == FLAT_LIB_EMITTER) {
+				a->emitter_cg_lib_idx[i] = flat_lib_hash_find(
+						fl, buckets, mask, fl->libraries[i].emitter.library_name);
+			}
+		}
+	}
+	free(buckets);
+}
+
+static bool flat_asset_detect_origin_centered(const struct flat *fl, const int *root_timeline_lib_idx)
+{
+	if (!fl || fl->hdr.width <= 0 || fl->hdr.height <= 0)
+		return false;
+	int nr_graphic = 0;
+	int nr_cg = 0;
+	for (size_t i = 0; i < fl->nr_timelines; i++) {
+		const struct flat_timeline *tl = &fl->timelines[i];
+		if (tl->type != FLAT_TIMELINE_GRAPHIC)
+			continue;
+		if (parts_flat_key_count(tl, 0) == 0)
+			return false;
+		const struct flat_key_data_graphic *k = parts_flat_key(tl, 0, 0);
+		if (!k || k->uk2 != 5 || fabsf(k->pos_x) >= 1.0f || fabsf(k->pos_y) >= 1.0f)
+			return false;
+		int lib_idx = root_timeline_lib_idx ? root_timeline_lib_idx[i] : -1;
+		if (lib_idx >= 0 && (size_t)lib_idx < fl->nr_libraries) {
+			enum flat_library_type ltype = fl->libraries[lib_idx].type;
+			if (ltype == FLAT_LIB_CG || ltype == FLAT_LIB_STOP_MOTION)
+				nr_cg++;
+		}
+		nr_graphic++;
+	}
+	return nr_graphic > 0 && nr_cg > 0;
 }
 
 static struct parts_flat_asset *flat_asset_load(struct string *filename)
@@ -625,6 +937,10 @@ static struct parts_flat_asset *flat_asset_load(struct string *filename)
 	}
 
 	a->base_textures = xcalloc(a->nr_libraries, sizeof(Texture));
+	a->base_rects = xcalloc(a->nr_libraries, sizeof(Rectangle));
+	a->base_atlas_idx = xmalloc(a->nr_libraries * sizeof(int));
+	for (size_t i = 0; i < a->nr_libraries; i++)
+		a->base_atlas_idx[i] = -1;
 	a->stop_motion_frames = xcalloc(a->nr_libraries, sizeof(struct flat_stop_motion_frames));
 	for (size_t i = 0; i < nr_libl; i++) {
 		struct flat_library *lib = &fl->libraries[i];
@@ -636,12 +952,15 @@ static struct parts_flat_asset *flat_asset_load(struct string *filename)
 			continue;
 		}
 		gfx_init_texture_with_cg(&a->base_textures[i], cg);
+		a->base_rects[i] = (Rectangle){ 0, 0, a->base_textures[i].w, a->base_textures[i].h };
 		cg_free(cg);
 		// Clear pointer into dfile->data before archive_free_data(dfile).
 		lib->cg.data = NULL;
 		lib->cg.size = 0;
 	}
-	parts_flat_load_atlases(fl, a->base_textures, nr_libl);
+	parts_flat_load_atlases(a, nr_libl);
+	a->vram_bytes = flat_asset_compute_vram_bytes(a);
+	flat_build_lib_index_cache(a);
 	for (size_t i = 0; i < fl->nr_libraries; i++) {
 		if (fl->libraries[i].type == FLAT_LIB_STOP_MOTION)
 			build_stop_motion_frames(fl, a->stop_motion_frames, (int)i);
@@ -672,9 +991,15 @@ static struct parts_flat_asset *flat_asset_load(struct string *filename)
 	}
 	a->width = max(0, w);
 	a->height = max(0, h);
+	a->origin_centered = flat_asset_detect_origin_centered(fl, a->root_timeline_lib_idx);
 
 	archive_free_data(dfile);
 	return a;
+}
+
+bool parts_flat_is_origin_centered(const struct parts_flat *f)
+{
+	return f && f->asset && f->asset->origin_centered;
 }
 
 static struct parts_flat_asset *flat_asset_acquire(struct string *filename)
@@ -682,8 +1007,13 @@ static struct parts_flat_asset *flat_asset_acquire(struct string *filename)
 	size_t len = (size_t)filename->size;
 	for (struct parts_flat_asset *a = flat_asset_head; a; a = a->next) {
 		if (a->name_len == len && memcmp(a->name, filename->text, len) == 0) {
-			if (a->ref == 0)
+			if (a->ref == 0) {
 				flat_asset_idle_count--;
+				if (flat_asset_idle_vram_bytes >= a->vram_bytes)
+					flat_asset_idle_vram_bytes -= a->vram_bytes;
+				else
+					flat_asset_idle_vram_bytes = 0;
+			}
 			a->ref++;
 			if (a != flat_asset_head) {
 				flat_asset_unlink(a);
@@ -726,7 +1056,26 @@ void parts_flat_recover_widget_skin(struct parts_flat *f, bool suspended)
 		if (index < 0 || (size_t)index >= f->asset->nr_libraries)
 			continue;
 		Texture *base = &f->asset->base_textures[index];
-		if (!gfx_remap_texture(base)) {
+		int aidx = f->asset->base_atlas_idx ? f->asset->base_atlas_idx[index] : -1;
+		if (aidx >= 0 && (size_t)aidx < f->asset->nr_talt_atlases) {
+			Texture *atlas = &f->asset->talt_atlases[aidx];
+			if (!gfx_remap_texture(atlas)) {
+				if (!tried_load) {
+					source = flat_asset_load(f->name);
+					tried_load = true;
+				}
+				if (source && (size_t)aidx < source->nr_talt_atlases) {
+					*atlas = source->talt_atlases[aidx];
+					source->talt_atlases[aidx].handle = 0;
+				}
+			}
+			for (size_t k = 0; k < f->asset->nr_libraries; k++) {
+				if (f->asset->base_atlas_idx[k] == aidx) {
+					f->asset->base_textures[k].handle = atlas->handle;
+					f->asset->base_textures[k].ctx_gen = atlas->ctx_gen;
+				}
+			}
+		} else if (!gfx_remap_texture(base)) {
 			if (!tried_load) {
 				source = flat_asset_load(f->name);
 				tried_load = true;
@@ -789,7 +1138,10 @@ bool parts_flat_update(struct parts_flat *f, int passed_time)
 	// Consume pending forward seek (from GoFramePartsFlat).
 	if (f->pending_seek_delta > 0) {
 		for (int i = 0; i < f->pending_seek_delta; i++) {
-			struct flat_key_stack key_stack = {0};
+			struct flat_key_stack key_stack = {
+				.asset = f->asset,
+				.timeline_lib_idx = f->asset ? f->asset->root_timeline_lib_idx : NULL,
+			};
 			flat_advance_layer(f->flat, f->root_state,
 					f->flat->timelines, f->flat->nr_timelines, &key_stack);
 		}
@@ -801,7 +1153,10 @@ bool parts_flat_update(struct parts_flat *f, int passed_time)
 	// One advance after load / seek.
 	if (f->needs_advance) {
 		f->needs_advance = false;
-		struct flat_key_stack key_stack = {0};
+		struct flat_key_stack key_stack = {
+			.asset = f->asset,
+			.timeline_lib_idx = f->asset ? f->asset->root_timeline_lib_idx : NULL,
+		};
 		bool changed = flat_advance_layer(f->flat, f->root_state,
 				f->flat->timelines, f->flat->nr_timelines, &key_stack);
 		f->elapsed = 0;
@@ -814,14 +1169,24 @@ bool parts_flat_update(struct parts_flat *f, int passed_time)
 	f->elapsed += passed_time * (double)f->fps_rate;
 	// Negative rates in v12 advance one frame per update, rather than reversing.
 	double frames = f->elapsed * f->flat->hdr.fps / 1000.0;
-	int delta = f->fps_rate < 0 ? 1 : (int)min(frames, (double)INT_MAX);
+#ifdef __SWITCH__
+	const double max_catchup = 12.0;
+#else
+	const double max_catchup = 120.0;
+#endif
+	int delta = f->fps_rate < 0 ? 1 : (int)min(frames, max_catchup);
 	if (!delta)
 		return false;
 	f->elapsed = f->fps_rate < 0 ? 0 : f->elapsed - (double)delta * 1000.0 / f->flat->hdr.fps;
+	if (frames > max_catchup)
+		f->elapsed = 0;
 
 	bool any_changed = false;
 	for (int i = 0; i < delta; i++) {
-		struct flat_key_stack key_stack = {0};
+		struct flat_key_stack key_stack = {
+			.asset = f->asset,
+			.timeline_lib_idx = f->asset ? f->asset->root_timeline_lib_idx : NULL,
+		};
 		if (flat_advance_layer(f->flat, f->root_state,
 				f->flat->timelines, f->flat->nr_timelines, &key_stack))
 			any_changed = true;
@@ -880,6 +1245,7 @@ void parts_flat_build_layer_matrix(const struct flat_key_data_graphic *key,
 static bool flat_layer_hittest(struct parts_flat *f,
 		struct flat_layer_state *state,
 		struct flat_timeline *timelines, size_t nr_timelines,
+		const int *timeline_lib_idx,
 		mat4 parent_m, float fx, float fy, int depth)
 {
 	if (depth >= FLAT_MAX_ANCESTOR_DEPTH)
@@ -895,7 +1261,9 @@ static bool flat_layer_hittest(struct parts_flat *f,
 		if (local < 0 || local >= tl->frame_count)
 			continue;
 
-		int lib_idx = parts_flat_find_library(f->flat, tl->library_name->text);
+		int lib_idx = timeline_lib_idx
+				? timeline_lib_idx[i]
+				: parts_flat_find_library(f->flat, tl->library_name->text);
 		if (lib_idx < 0 || (size_t)lib_idx >= f->flat->nr_libraries)
 			continue;
 		struct flat_library *lib = &f->flat->libraries[lib_idx];
@@ -917,9 +1285,12 @@ static bool flat_layer_hittest(struct parts_flat *f,
 			if (lib->type == FLAT_LIB_TIMELINE) {
 				struct flat_layer_state *child = (state && i < state->nr_timelines)
 						? state->children[i] : NULL;
+				const int *child_lib_idx = (f->asset && f->asset->lib_timeline_lib_idx
+						&& (size_t)lib_idx < f->asset->nr_libraries)
+						? f->asset->lib_timeline_lib_idx[lib_idx] : NULL;
 				if (flat_layer_hittest(f, child,
 						lib->timeline.timelines, lib->timeline.nr_timelines,
-						m, fx, fy, depth + 1))
+						child_lib_idx, m, fx, fy, depth + 1))
 					return true;
 				continue;
 			}
@@ -973,6 +1344,7 @@ bool parts_flat_hittest(struct parts_flat *f, float x, float y)
 	glm_mat4_identity(root);
 	return flat_layer_hittest(f, f->root_state,
 			f->flat->timelines, f->flat->nr_timelines,
+			f->asset ? f->asset->root_timeline_lib_idx : NULL,
 			root, fx, fy, 0);
 }
 
@@ -1061,42 +1433,6 @@ static float emitter_gravity_displacement(int age, struct flat_emitter *em, int 
 // Lerp from `begin` to `end` at `t`, with per-endpoint random jitter scaled
 // by begin_rand / end_rand. When `sync` is true, both endpoints share the
 // same jitter draw (but the second draw is still consumed, to keep the RNG
-// sequence stable across the sync flag).
-static float lerp_with_jitter(struct mt19937 *mt,
-		float begin, float begin_rand, float end, float end_rand,
-		bool sync, float t)
-{
-	float r1 = mt_next_signed(mt) * begin_rand;
-	float r2 = mt_next_signed(mt) * end_rand;
-	float b = begin + r1;
-	float e = end + (sync ? r1 : r2);
-	return b + (e - b) * t;
-}
-
-static void emitter_interpolate_scale(float t, struct flat_emitter *em,
-		struct mt19937 *mt, vec2 out)
-{
-	float overall = lerp_with_jitter(mt, em->begin_scale, em->begin_scale_rand,
-			em->end_scale, em->end_scale_rand, em->sync_scale_rand, t);
-	float x = lerp_with_jitter(mt, em->begin_x_scale, em->begin_x_scale_rand,
-			em->end_x_scale, em->end_x_scale_rand, em->sync_scale_rand, t);
-	float y = lerp_with_jitter(mt, em->begin_y_scale, em->begin_y_scale_rand,
-			em->end_y_scale, em->end_y_scale_rand, em->sync_scale_rand, t);
-	out[0] = x * overall;
-	out[1] = y * overall;
-}
-
-static void emitter_interpolate_rotation(float t, struct flat_emitter *em,
-		struct mt19937 *mt, vec3 out)
-{
-	out[0] = lerp_with_jitter(mt, em->begin_x_angle, em->begin_x_angle_rand,
-			em->end_x_angle, em->end_x_angle_rand, em->sync_rotation_rand, t);
-	out[1] = lerp_with_jitter(mt, em->begin_y_angle, em->begin_y_angle_rand,
-			em->end_y_angle, em->end_y_angle_rand, em->sync_rotation_rand, t);
-	out[2] = lerp_with_jitter(mt, em->begin_z_angle, em->begin_z_angle_rand,
-			em->end_z_angle, em->end_z_angle_rand, em->sync_rotation_rand, t);
-}
-
 static void emitter_calc_create_position(struct flat_emitter *em,
 		struct mt19937 *mt, vec3 out)
 {
@@ -1221,103 +1557,219 @@ static float emitter_calc_displacement(int age, struct flat_emitter *em,
 	return displacement;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
 static void eval_quadratic_bezier_arclen(vec2 p0, vec2 p1, vec2 p2, int step_idx, vec2 out)
 {
 	if (step_idx > 1024) {
 		glm_vec2_zero(out);
 		return;
 	}
-	vec2 pts[1024];
-	const float inv_1024 = 1.0f / 1024.0f;
-	for (int k = 0; k < 1024; k++) {
-		float s = (float)k * inv_1024;
-		float om = 1.0f - s;
-		float b0 = om * om;
-		float b1 = 2.0f * s * om;
-		float b2 = s * s;
-		pts[k][0] = b0 * p0[0] + b1 * p1[0] + b2 * p2[0];
-		pts[k][1] = b0 * p0[1] + b1 * p1[1] + b2 * p2[1];
-	}
-
-	float seg_lens[1023];
-	float total_len = 0.0f;
-	for (int k = 0; k < 1023; k++) {
-		float dx = pts[k + 1][0] - pts[k][0];
-		float dy = pts[k + 1][1] - pts[k][1];
-		seg_lens[k] = sqrtf(dx * dx + dy * dy);
-		total_len += seg_lens[k];
-	}
-
-	float unit_len = total_len * inv_1024;
-	float target_len = (float)step_idx * unit_len;
-	float accum = 0.0f;
-	for (int k = 0; k < 1023; k++) {
-		accum += seg_lens[k];
-		if (target_len == accum) {
-			glm_vec2_copy(pts[k + 1], out);
-			return;
-		}
-		if (accum > target_len) {
-			if (k == 1022 || unit_len == 0.0f || (pts[k][0] == 0.0f && pts[k][1] == 0.0f)) {
-				glm_vec2_copy(pts[k + 1], out);
-			} else {
-				float frac = (target_len - accum) / unit_len;
-				out[0] = pts[k + 1][0] + (pts[k][0] - pts[k + 1][0]) * frac;
-				out[1] = pts[k + 1][1] + (pts[k][1] - pts[k + 1][1]) * frac;
-			}
-			return;
-		}
-	}
-	glm_vec2_zero(out);
-}
-
-static void emitter_calc_trajectory(int age, struct flat_emitter *em,
-		vec2 dir, vec3 create_pos, vec2 track_pos,
-		int fps, float pixels_per_meter, float move_rand_factor, vec2 out)
-{
-	if (em->end_pos_type == EMITTER_END_POS_FIXED && pixels_per_meter != 0.0f) {
-		float end_disp = emitter_calc_displacement(em->particle_lifetime, em, fps, move_rand_factor);
-		vec2 create_px = {
-			create_pos[0] * pixels_per_meter,
-			create_pos[1] * pixels_per_meter,
-		};
-		vec2 p0 = {
-			track_pos[0] + create_px[0],
-			track_pos[1] + create_px[1],
-		};
-		vec2 p1 = {
-			p0[0] + dir[0] * end_disp * pixels_per_meter,
-			p0[1] + dir[1] * end_disp * pixels_per_meter,
-		};
-		vec2 p2 = { em->end_pos_x, em->end_pos_y };
-		if (em->pos_track_mode == 1) {
-			p2[0] += track_pos[0];
-			p2[1] += track_pos[1];
-		}
-
-		float u = em->particle_lifetime > 0
-				? max(0.0f, min(1.0f, (float)age / em->particle_lifetime))
-				: 0.0f;
-		float accel = em->acceleration * move_rand_factor;
-		float norm_s;
-		if (accel > 0.0f) {
-			norm_s = u * u;
-		} else if (accel < 0.0f) {
-			float om = 1.0f - u;
-			norm_s = 1.0f - om * om;
-		} else {
-			norm_s = u;
-		}
-		int step_idx = (int)(norm_s * 1024.0f);
-		vec2 b_pos;
-		eval_quadratic_bezier_arclen(p0, p1, p2, step_idx, b_pos);
-		out[0] = (b_pos[0] - create_px[0] - track_pos[0]) / pixels_per_meter;
-		out[1] = (b_pos[1] - create_px[1] - track_pos[1]) / pixels_per_meter;
+	if (step_idx <= 0) {
+		glm_vec2_copy(p0, out);
 		return;
 	}
 
-	float displacement = emitter_calc_displacement(age, em, fps, move_rand_factor);
-	glm_vec2_scale(dir, displacement, out);
+	// 64-segment forward-differenced cumulative arc-length table over the
+	// same [0, 1023/1024] parameter domain as the 1024-step reference.
+	enum { BEZIER_ARCLEN_STEPS = 64 };
+	const float s_max = 1023.0f / 1024.0f;
+	const float h = s_max / (float)BEZIER_ARCLEN_STEPS;
+	float ax = p1[0] - p0[0], ay = p1[1] - p0[1];
+	float cx = p0[0] - 2.0f * p1[0] + p2[0];
+	float cy = p0[1] - 2.0f * p1[1] + p2[1];
+	float dx = 2.0f * h * ax + h * h * cx;
+	float dy = 2.0f * h * ay + h * h * cy;
+	float ddx = 2.0f * h * h * cx;
+	float ddy = 2.0f * h * h * cy;
+
+	float cum_len[BEZIER_ARCLEN_STEPS + 1];
+	cum_len[0] = 0.0f;
+	float total_len = 0.0f;
+	for (int k = 0; k < BEZIER_ARCLEN_STEPS; k++) {
+		total_len += sqrtf(dx * dx + dy * dy);
+		cum_len[k + 1] = total_len;
+		dx += ddx;
+		dy += ddy;
+	}
+
+	if (total_len == 0.0f) {
+		glm_vec2_copy(p0, out);
+		return;
+	}
+
+	float s;
+	if (step_idx == 1024) {
+		s = s_max;
+	} else {
+		float target_len = total_len * ((float)step_idx * (1.0f / 1024.0f));
+		int lo = 0, hi = BEZIER_ARCLEN_STEPS;
+		while (lo + 1 < hi) {
+			int mid = (lo + hi) >> 1;
+			if (cum_len[mid] < target_len)
+				lo = mid;
+			else
+				hi = mid;
+		}
+		float seg_len = cum_len[lo + 1] - cum_len[lo];
+		float frac = seg_len > 0.0f ? (target_len - cum_len[lo]) / seg_len : 0.0f;
+		s = ((float)lo + frac) * h;
+	}
+
+	float om = 1.0f - s;
+	float b0 = om * om;
+	float b1 = 2.0f * s * om;
+	float b2 = s * s;
+	out[0] = b0 * p0[0] + b1 * p1[0] + b2 * p2[0];
+	out[1] = b0 * p0[1] + b1 * p1[1] + b2 * p2[1];
+}
+
+static void eval_quadratic_bezier_from_lut(vec2 p0, vec2 p1, vec2 p2,
+		const float cum_len[65], float total_len, int step_idx, vec2 out)
+{
+	if (step_idx > 1024) {
+		glm_vec2_zero(out);
+		return;
+	}
+	if (step_idx <= 0 || total_len <= 0.0f) {
+		glm_vec2_copy(p0, out);
+		return;
+	}
+	const float s_max = 1023.0f / 1024.0f;
+	const float h = s_max / 64.0f;
+	float s;
+	if (step_idx == 1024) {
+		s = s_max;
+	} else {
+		float target_len = total_len * ((float)step_idx * (1.0f / 1024.0f));
+		int lo = 0, hi = 64;
+		while (lo + 1 < hi) {
+			int mid = (lo + hi) >> 1;
+			if (cum_len[mid] < target_len)
+				lo = mid;
+			else
+				hi = mid;
+		}
+		float seg_len = cum_len[lo + 1] - cum_len[lo];
+		float frac = seg_len > 0.0f ? (target_len - cum_len[lo]) / seg_len : 0.0f;
+		s = ((float)lo + frac) * h;
+	}
+	float om = 1.0f - s;
+	float b0 = om * om;
+	float b1 = 2.0f * s * om;
+	float b2 = s * s;
+	out[0] = b0 * p0[0] + b1 * p1[0] + b2 * p2[0];
+	out[1] = b0 * p0[1] + b1 * p1[1] + b2 * p2[1];
+}
+
+static void build_quadratic_bezier_lut(vec2 p0, vec2 p1, vec2 p2,
+		float cum_len[65], float *total_len_out)
+{
+	const float s_max = 1023.0f / 1024.0f;
+	const float h = s_max / 64.0f;
+	float ax = p1[0] - p0[0], ay = p1[1] - p0[1];
+	float cx = p0[0] - 2.0f * p1[0] + p2[0];
+	float cy = p0[1] - 2.0f * p1[1] + p2[1];
+	float dx = 2.0f * h * ax + h * h * cx;
+	float dy = 2.0f * h * ay + h * h * cy;
+	float ddx = 2.0f * h * h * cx;
+	float ddy = 2.0f * h * h * cy;
+	cum_len[0] = 0.0f;
+	float total_len = 0.0f;
+	for (int k = 0; k < 64; k++) {
+		total_len += sqrtf(dx * dx + dy * dy);
+		cum_len[k + 1] = total_len;
+		dx += ddx;
+		dy += ddy;
+	}
+	*total_len_out = total_len;
+}
+
+static void jitter_endpoints(struct mt19937 *mt,
+		float begin, float begin_rand, float end, float end_rand,
+		bool sync, float *b_out, float *e_out)
+{
+	float r1 = mt_next_signed(mt) * begin_rand;
+	float r2 = mt_next_signed(mt) * end_rand;
+	*b_out = begin + r1;
+	*e_out = end + (sync ? r1 : r2);
+}
+
+static struct flat_emitter_spawn_cache_slot *emitter_get_spawn_cache(
+		struct flat_emitter *em, int birth_frame, int count,
+		vec2 parent_vel, vec2 track_pos, int fps, float pixels_per_meter)
+{
+	uintptr_t ptr_hash = ((uintptr_t)em >> 4) ^ ((uintptr_t)em >> 11);
+	uint32_t slot_idx = (uint32_t)(ptr_hash ^ ((uint32_t)birth_frame * 2654435761u))
+			& (EMITTER_SPAWN_CACHE_SIZE - 1);
+	struct flat_emitter_spawn_cache_slot *slot = &emitter_spawn_cache[slot_idx];
+	bool track_matters = (em->end_pos_type == EMITTER_END_POS_FIXED && em->pos_track_mode == 2);
+	if (slot->gen == emitter_spawn_cache_gen && slot->em == em &&
+	    slot->birth_frame == birth_frame && slot->count == count &&
+	    slot->fps == fps && slot->pixels_per_meter == pixels_per_meter &&
+	    slot->parent_vel[0] == parent_vel[0] && slot->parent_vel[1] == parent_vel[1] &&
+	    (!track_matters || (slot->fixed_track_pos[0] == track_pos[0] &&
+	                        slot->fixed_track_pos[1] == track_pos[1]))) {
+		return slot;
+	}
+	if (count > slot->cap_particles) {
+		slot->particles = xrealloc(slot->particles,
+				(size_t)count * sizeof(struct flat_emitter_cached_particle));
+		slot->cap_particles = count;
+	}
+	struct mt19937 mt;
+	mt19937_init(&mt, (uint32_t)em->rand_seed * (uint32_t)(birth_frame + 1));
+	for (int i = 0; i < count; i++) {
+		struct flat_emitter_cached_particle *cp = &slot->particles[i];
+		jitter_endpoints(&mt, em->begin_scale, em->begin_scale_rand,
+				em->end_scale, em->end_scale_rand, em->sync_scale_rand,
+				&cp->overall_b, &cp->overall_e);
+		jitter_endpoints(&mt, em->begin_x_scale, em->begin_x_scale_rand,
+				em->end_x_scale, em->end_x_scale_rand, em->sync_scale_rand,
+				&cp->sx_b, &cp->sx_e);
+		jitter_endpoints(&mt, em->begin_y_scale, em->begin_y_scale_rand,
+				em->end_y_scale, em->end_y_scale_rand, em->sync_scale_rand,
+				&cp->sy_b, &cp->sy_e);
+		emitter_calc_create_position(em, &mt, cp->create_pos);
+		jitter_endpoints(&mt, em->begin_x_angle, em->begin_x_angle_rand,
+				em->end_x_angle, em->end_x_angle_rand, em->sync_rotation_rand,
+				&cp->rot_b[0], &cp->rot_e[0]);
+		jitter_endpoints(&mt, em->begin_y_angle, em->begin_y_angle_rand,
+				em->end_y_angle, em->end_y_angle_rand, em->sync_rotation_rand,
+				&cp->rot_b[1], &cp->rot_e[1]);
+		jitter_endpoints(&mt, em->begin_z_angle, em->begin_z_angle_rand,
+				em->end_z_angle, em->end_z_angle_rand, em->sync_rotation_rand,
+				&cp->rot_b[2], &cp->rot_e[2]);
+		emitter_calc_direction(em, &mt, parent_vel, cp->create_pos, cp->dir);
+		cp->move_rand_factor = 1.0f - (mt_next(&mt) - 0.5f) * em->move_rand * 0.01f;
+		cp->align_angle = (em->align_to_direction && (cp->dir[0] != 0 || cp->dir[1] != 0))
+				? (glm_deg(atan2f(cp->dir[1], cp->dir[0])) + 90.0f) : 0.0f;
+		cp->has_bezier = false;
+		if (em->end_pos_type == EMITTER_END_POS_FIXED && pixels_per_meter != 0.0f) {
+			cp->bezier_end_disp = emitter_calc_displacement(em->particle_lifetime, em, fps, cp->move_rand_factor);
+			vec2 create_px = { cp->create_pos[0] * pixels_per_meter, cp->create_pos[1] * pixels_per_meter };
+			vec2 p0 = { (track_matters ? track_pos[0] : 0.0f) + create_px[0],
+				    (track_matters ? track_pos[1] : 0.0f) + create_px[1] };
+			vec2 p1 = { p0[0] + cp->dir[0] * cp->bezier_end_disp * pixels_per_meter,
+				    p0[1] + cp->dir[1] * cp->bezier_end_disp * pixels_per_meter };
+			vec2 p2 = { em->end_pos_x, em->end_pos_y };
+			build_quadratic_bezier_lut(p0, p1, p2, cp->bezier_cum_len, &cp->bezier_total_len);
+			cp->has_bezier = true;
+		}
+	}
+	slot->gen = emitter_spawn_cache_gen;
+	slot->em = em;
+	slot->birth_frame = birth_frame;
+	slot->count = count;
+	slot->fps = fps;
+	slot->pixels_per_meter = pixels_per_meter;
+	slot->parent_vel[0] = parent_vel[0];
+	slot->parent_vel[1] = parent_vel[1];
+	slot->fixed_track_pos[0] = track_matters ? track_pos[0] : 0.0f;
+	slot->fixed_track_pos[1] = track_matters ? track_pos[1] : 0.0f;
+	slot->nr_particles = count;
+	return slot;
 }
 
 // Resolve the per-frame emitter layer properties (pos, alpha, colors, reverse
@@ -1367,7 +1819,10 @@ bool parts_flat_emitter_get_align_offset(struct parts_flat *f, int emitter_lib_i
 	if (f->flat->hdr.fps <= 0)
 		return false;
 
-	int cg_lib_idx = parts_flat_find_library(f->flat, em->library_name->text);
+	int cg_lib_idx = (f->asset && f->asset->emitter_cg_lib_idx
+			&& emitter_lib_idx >= 0 && (size_t)emitter_lib_idx < f->asset->nr_libraries)
+			? f->asset->emitter_cg_lib_idx[emitter_lib_idx]
+			: parts_flat_find_library(f->flat, em->library_name->text);
 	if (cg_lib_idx < 0 || (size_t)cg_lib_idx >= f->flat->nr_libraries)
 		return false;
 	if (f->flat->libraries[cg_lib_idx].type == FLAT_LIB_STOP_MOTION) {
@@ -1412,7 +1867,10 @@ void parts_flat_foreach_emitter_particle(struct parts_flat *f, int emitter_lib_i
 		return;
 
 	// Resolve the particle CG.
-	int lib_idx = parts_flat_find_library(fl, em->library_name->text);
+	int lib_idx = (f->asset && f->asset->emitter_cg_lib_idx
+			&& emitter_lib_idx >= 0 && (size_t)emitter_lib_idx < f->asset->nr_libraries)
+			? f->asset->emitter_cg_lib_idx[emitter_lib_idx]
+			: parts_flat_find_library(fl, em->library_name->text);
 	if (lib_idx < 0)
 		return;
 	if (fl->libraries[lib_idx].type == FLAT_LIB_STOP_MOTION) {
@@ -1428,17 +1886,19 @@ void parts_flat_foreach_emitter_particle(struct parts_flat *f, int emitter_lib_i
 	if (em->direction_type == EMITTER_DIRECTION_PARENT
 			|| em->direction_type == EMITTER_DIRECTION_PARENT_REVERSE) {
 		const struct flat_key_data_graphic *cur = parts_flat_key(timeline, birth_frame, instance);
-		if (birth_frame > 0) {
-			const struct flat_key_data_graphic *prev = parts_flat_key(timeline, birth_frame - 1, instance);
-			if (prev) {
-				parent_vel[0] = cur->pos_x - prev->pos_x;
-				parent_vel[1] = cur->pos_y - prev->pos_y;
-			}
-		} else if (birth_frame + 1 < frame_count) {
-			const struct flat_key_data_graphic *next = parts_flat_key(timeline, birth_frame + 1, instance);
-			if (next) {
-				parent_vel[0] = next->pos_x - cur->pos_x;
-				parent_vel[1] = next->pos_y - cur->pos_y;
+		if (cur) {
+			if (birth_frame > 0) {
+				const struct flat_key_data_graphic *prev = parts_flat_key(timeline, birth_frame - 1, instance);
+				if (prev) {
+					parent_vel[0] = cur->pos_x - prev->pos_x;
+					parent_vel[1] = cur->pos_y - prev->pos_y;
+				}
+			} else if (birth_frame + 1 < frame_count) {
+				const struct flat_key_data_graphic *next = parts_flat_key(timeline, birth_frame + 1, instance);
+				if (next) {
+					parent_vel[0] = next->pos_x - cur->pos_x;
+					parent_vel[1] = next->pos_y - cur->pos_y;
+				}
 			}
 		}
 	}
@@ -1460,32 +1920,61 @@ void parts_flat_foreach_emitter_particle(struct parts_flat *f, int emitter_lib_i
 		}
 	}
 
-	struct mt19937 mt;
-	mt19937_init(&mt, (uint32_t)em->rand_seed * (uint32_t)(birth_frame + 1));
-
 	int fps = fl->hdr.fps;
 	float pixels_per_meter = fl->hdr.meter != 0.0f ? (float)fl->hdr.game_view_width / fl->hdr.meter : 0.0f;
 	float t = em->particle_lifetime > 0 ? (float)age / em->particle_lifetime : 0;
 	float gravity_y = emitter_gravity_displacement(age, em, fps);
 
+	struct flat_emitter_spawn_cache_slot *cache = emitter_get_spawn_cache(
+			em, birth_frame, count, parent_vel, track_pos, fps, pixels_per_meter);
+
 	for (int i = 0; i < count; i++) {
+		const struct flat_emitter_cached_particle *cp = &cache->particles[i];
 		struct flat_emitter_particle p;
-		emitter_interpolate_scale(t, em, &mt, p.scale);
-		vec3 create_pos;
-		emitter_calc_create_position(em, &mt, create_pos);
-		emitter_interpolate_rotation(t, em, &mt, p.rot);
-		vec2 dir;
-		emitter_calc_direction(em, &mt, parent_vel, create_pos, dir);
-		float move_rand_factor = 1.0f - (mt_next(&mt) - 0.5f) * em->move_rand * 0.01f;
+		float overall = cp->overall_b + (cp->overall_e - cp->overall_b) * t;
+		p.scale[0] = (cp->sx_b + (cp->sx_e - cp->sx_b) * t) * overall;
+		p.scale[1] = (cp->sy_b + (cp->sy_e - cp->sy_b) * t) * overall;
+		p.rot[0] = cp->rot_b[0] + (cp->rot_e[0] - cp->rot_b[0]) * t;
+		p.rot[1] = cp->rot_b[1] + (cp->rot_e[1] - cp->rot_b[1]) * t;
+		p.rot[2] = cp->rot_b[2] + (cp->rot_e[2] - cp->rot_b[2]) * t + cp->align_angle;
+
 		vec2 traj;
-		emitter_calc_trajectory(age, em, dir, create_pos, track_pos,
-				fps, pixels_per_meter, move_rand_factor, traj);
+		if (cp->has_bezier) {
+			vec2 create_px = { cp->create_pos[0] * pixels_per_meter, cp->create_pos[1] * pixels_per_meter };
+			vec2 p0 = { track_pos[0] + create_px[0], track_pos[1] + create_px[1] };
+			vec2 p1 = { p0[0] + cp->dir[0] * cp->bezier_end_disp * pixels_per_meter,
+				    p0[1] + cp->dir[1] * cp->bezier_end_disp * pixels_per_meter };
+			vec2 p2 = { em->end_pos_x, em->end_pos_y };
+			if (em->pos_track_mode == 1) {
+				p2[0] += track_pos[0];
+				p2[1] += track_pos[1];
+			}
+			float u = em->particle_lifetime > 0
+					? max(0.0f, min(1.0f, (float)age / em->particle_lifetime))
+					: 0.0f;
+			float accel = em->acceleration * cp->move_rand_factor;
+			float norm_s;
+			if (accel > 0.0f) {
+				norm_s = u * u;
+			} else if (accel < 0.0f) {
+				float om = 1.0f - u;
+				norm_s = 1.0f - om * om;
+			} else {
+				norm_s = u;
+			}
+			int step_idx = (int)(norm_s * 1024.0f);
+			vec2 b_pos;
+			eval_quadratic_bezier_from_lut(p0, p1, p2, cp->bezier_cum_len,
+					cp->bezier_total_len, step_idx, b_pos);
+			traj[0] = (b_pos[0] - create_px[0] - track_pos[0]) / pixels_per_meter;
+			traj[1] = (b_pos[1] - create_px[1] - track_pos[1]) / pixels_per_meter;
+		} else {
+			float displacement = emitter_calc_displacement(age, em, fps, cp->move_rand_factor);
+			glm_vec2_scale((float *)cp->dir, displacement, traj);
+		}
 
-		if (em->align_to_direction && (dir[0] != 0 || dir[1] != 0))
-			p.rot[2] += glm_deg(atan2f(dir[1], dir[0])) + 90;
-
-		p.pos[0] = (create_pos[0] + traj[0]) * pixels_per_meter;
-		p.pos[1] = (create_pos[1] + traj[1] + gravity_y) * pixels_per_meter;
+		p.pos[0] = (cp->create_pos[0] + traj[0]) * pixels_per_meter;
+		p.pos[1] = (cp->create_pos[1] + traj[1] + gravity_y) * pixels_per_meter;
 		p.fade_alpha = fade_alpha;
 		p.cg_lib_idx = lib_idx;
 
@@ -1538,8 +2027,10 @@ bool PE_IsPartsFlatEnd(int parts_no, int state)
 	if (!parts_state_valid(--state))
 		return false;
 
-	struct parts *parts = parts_get(parts_no);
-	struct parts_flat *f = parts_get_flat(parts, state);
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || parts->states[state].type != PARTS_FLAT)
+		return true;
+	struct parts_flat *f = &parts->states[state].flat;
 	if (!f->flat || !f->root_state)
 		return true;
 	// Ixseal waits for the opening segment of its location banner to finish
@@ -1554,8 +2045,10 @@ int PE_GetPartsFlatCurrentFrameNumber(int parts_no, int state)
 	if (!parts_state_valid(--state))
 		return 0;
 
-	struct parts *parts = parts_get(parts_no);
-	struct parts_flat *f = parts_get_flat(parts, state);
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || parts->states[state].type != PARTS_FLAT)
+		return 0;
+	struct parts_flat *f = &parts->states[state].flat;
 	if (!f->flat || !f->root_state)
 		return 0;
 	return f->root_state->current_frame + f->pending_seek_delta;
@@ -1620,6 +2113,7 @@ bool PE_SetPartsFlatAndStop(int parts_no, struct string *filename, int state)
 	struct parts_flat *f = parts_get_flat(parts, state);
 	bool result = parts_flat_load(parts, f, filename);
 	f->stopped = true;
+	parts_dirty(parts);
 	return result;
 }
 
@@ -1669,8 +2163,10 @@ bool PE_GoFramePartsFlat(int parts_no, int frame_no, int state)
 		f->pending_seek_delta = 0;
 		f->needs_advance = true;
 	} else {
-		// Forward seek: defer to next update.
-		f->pending_seek_delta = frame_no - current;
+		// Forward seek: clamp to end_frame and defer to next update.
+		int target = min(max(0, frame_no), f->end_frame);
+		f->root_state->stopped = false;
+		f->pending_seek_delta = max(0, target - current);
 	}
 	f->elapsed = 0;
 	parts_dirty(parts);
@@ -1682,8 +2178,10 @@ int PE_GetPartsFlatEndFrame(int parts_no, int state)
 	if (!parts_state_valid(--state))
 		return 0;
 
-	struct parts *parts = parts_get(parts_no);
-	struct parts_flat *f = parts_get_flat(parts, state);
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || parts->states[state].type != PARTS_FLAT)
+		return -1;
+	struct parts_flat *f = &parts->states[state].flat;
 	return f->flat ? f->end_frame : -1;
 }
 
@@ -1696,13 +2194,19 @@ void PE_SetFlatFPSRate(int parts_no, float rate, int state)
 float PE_GetFlatFPSRate(int parts_no, int state)
 {
 	if (!parts_state_valid(--state)) return 1.0f;
-	return parts_get_flat(parts_get(parts_no), state)->fps_rate;
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || parts->states[state].type != PARTS_FLAT)
+		return 1.0f;
+	return parts->states[state].flat.fps_rate;
 }
 
 int PE_GetFlatFPS(int parts_no, int state)
 {
 	if (!parts_state_valid(--state)) return 0;
-	struct parts_flat *flat = parts_get_flat(parts_get(parts_no), state);
+	struct parts *parts = parts_try_get(parts_no);
+	if (!parts || parts->states[state].type != PARTS_FLAT)
+		return 0;
+	struct parts_flat *flat = &parts->states[state].flat;
 	return flat->flat ? flat->flat->hdr.fps : 0;
 }
 
@@ -1973,10 +2477,12 @@ void PE_ClearChangeFlatSound(int parts_no, int state)
 	(void)state;
 }
 
-static void flat_set_enable_layer_recursive(struct flat *fl, struct flat_layer_state *s,
+static void flat_set_enable_layer_recursive(struct parts_flat *f, struct flat_layer_state *s,
 		struct flat_timeline *timelines, size_t nr_timelines,
+		const int *timeline_lib_idx,
 		const char *name, bool enable, int depth)
 {
+	struct flat *fl = f ? f->flat : NULL;
 	if (!fl || !s || !timelines || depth > FLAT_MAX_ANCESTOR_DEPTH)
 		return;
 	size_t n = min(s->nr_timelines, nr_timelines);
@@ -1985,12 +2491,17 @@ static void flat_set_enable_layer_recursive(struct flat *fl, struct flat_layer_s
 			s->disabled_timelines[i] = !enable;
 		if (timelines[i].type == FLAT_TIMELINE_GRAPHIC && s->children && s->children[i]
 				&& timelines[i].library_name) {
-			int lib_idx = parts_flat_find_library(fl, timelines[i].library_name->text);
+			int lib_idx = timeline_lib_idx
+					? timeline_lib_idx[i]
+					: parts_flat_find_library(fl, timelines[i].library_name->text);
 			if (lib_idx >= 0 && fl->libraries[lib_idx].type == FLAT_LIB_TIMELINE) {
-				flat_set_enable_layer_recursive(fl, s->children[i],
+				const int *child_lib_idx = (f->asset && f->asset->lib_timeline_lib_idx
+						&& (size_t)lib_idx < f->asset->nr_libraries)
+						? f->asset->lib_timeline_lib_idx[lib_idx] : NULL;
+				flat_set_enable_layer_recursive(f, s->children[i],
 						fl->libraries[lib_idx].timeline.timelines,
 						fl->libraries[lib_idx].timeline.nr_timelines,
-						name, enable, depth + 1);
+						child_lib_idx, name, enable, depth + 1);
 			}
 		}
 	}
@@ -2006,15 +2517,19 @@ void PE_SetFlatEnableLayer(int parts_no, struct string *name, bool enable, int s
 	struct parts_flat *f = &parts->states[state].flat;
 	if (!f->flat || !f->root_state)
 		return;
-	flat_set_enable_layer_recursive(f->flat, f->root_state, f->flat->timelines,
-			f->flat->nr_timelines, name->text, enable, 0);
+	flat_set_enable_layer_recursive(f, f->root_state, f->flat->timelines,
+			f->flat->nr_timelines,
+			f->asset ? f->asset->root_timeline_lib_idx : NULL,
+			name->text, enable, 0);
 	parts_dirty(parts);
 }
 
-static bool flat_is_enable_layer_recursive(struct flat *fl, struct flat_layer_state *s,
+static bool flat_is_enable_layer_recursive(struct parts_flat *f, struct flat_layer_state *s,
 		struct flat_timeline *timelines, size_t nr_timelines,
+		const int *timeline_lib_idx,
 		const char *name, bool *found, int depth)
 {
+	struct flat *fl = f ? f->flat : NULL;
 	if (!fl || !s || !timelines || depth > FLAT_MAX_ANCESTOR_DEPTH)
 		return true;
 	size_t n = min(s->nr_timelines, nr_timelines);
@@ -2025,12 +2540,17 @@ static bool flat_is_enable_layer_recursive(struct flat *fl, struct flat_layer_st
 		}
 		if (timelines[i].type == FLAT_TIMELINE_GRAPHIC && s->children && s->children[i]
 				&& timelines[i].library_name) {
-			int lib_idx = parts_flat_find_library(fl, timelines[i].library_name->text);
+			int lib_idx = timeline_lib_idx
+					? timeline_lib_idx[i]
+					: parts_flat_find_library(fl, timelines[i].library_name->text);
 			if (lib_idx >= 0 && fl->libraries[lib_idx].type == FLAT_LIB_TIMELINE) {
-				bool res = flat_is_enable_layer_recursive(fl, s->children[i],
+				const int *child_lib_idx = (f->asset && f->asset->lib_timeline_lib_idx
+						&& (size_t)lib_idx < f->asset->nr_libraries)
+						? f->asset->lib_timeline_lib_idx[lib_idx] : NULL;
+				bool res = flat_is_enable_layer_recursive(f, s->children[i],
 						fl->libraries[lib_idx].timeline.timelines,
 						fl->libraries[lib_idx].timeline.nr_timelines,
-						name, found, depth + 1);
+						child_lib_idx, name, found, depth + 1);
 				if (*found)
 					return res;
 			}
@@ -2050,8 +2570,10 @@ bool PE_IsFlatEnableLayer(int parts_no, struct string *name, int state)
 	if (!f->flat || !f->root_state)
 		return false;
 	bool found = false;
-	return flat_is_enable_layer_recursive(f->flat, f->root_state, f->flat->timelines,
-			f->flat->nr_timelines, name->text, &found, 0);
+	return flat_is_enable_layer_recursive(f, f->root_state, f->flat->timelines,
+			f->flat->nr_timelines,
+			f->asset ? f->asset->root_timeline_lib_idx : NULL,
+			name->text, &found, 0);
 }
 
 int PE_GetFlatGameViewWidth(int parts_no, int state)

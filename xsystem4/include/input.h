@@ -189,6 +189,7 @@ extern bool keyboard_focus;
 void input_parts_poll_begin(bool allow_press);
 void input_notify_parts_poll(bool allow_press, bool clicking);
 void input_cancel_long_touch(void);
+void input_end_session(void);
 void input_reset_close_hook(void);
 void input_set_close_hook(bool enabled);
 bool input_get_close_hook(void);
@@ -202,6 +203,7 @@ uint64_t input_take_long_touch_click_cancel(void);
 
 void handle_window_events(void);
 void handle_events(void);
+void handle_events_once_per_ms(void);
 bool key_is_down(enum sact_keycode code);
 void key_clear_flag(bool no_ctrl);
 // Hold or release a key on behalf of the engine; survives the per-poll key rebuild.
@@ -212,7 +214,7 @@ int joy_get_num_controllers(void);
 bool joy_is_button_down(int controller, int code);
 float joy_get_axis_value(int controller, int axis);
 bool joy_get_stick_status(int controller, int type, float *deg, float *pow);
-bool joy_get_digital_stick_status(int controller, int type, bool *left, bool *right, bool *up, bool *down);
+bool joy_get_digital_stick_status(int controller, int type, int *left, int *right, int *up, int *down);
 void joy_rumble(int controller, int magnitude, int duration_ms);
 void input_set_gamepad_config_json(const char *json);
 void input_set_virtual_stick(int stick_id, float x, float y);
@@ -224,6 +226,9 @@ void input_set_android_pad_motion(int device_id, float lx, float ly, float rx, f
 		float lt, float rt, float hat_x, float hat_y);
 char *input_get_controller_status_json(void);
 void input_reset_gamepad_cursor(bool visible);
+#ifdef __SWITCH__
+bool input_get_switch_cursor(float *norm_x, float *norm_y, bool *clicking);
+#endif
 void mouse_get_pos(int *x, int *y);
 void mouse_set_pos(int x, int y);
 void mouse_get_wheel(int *forward, int *back);

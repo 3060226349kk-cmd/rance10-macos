@@ -22,6 +22,9 @@
 #include FT_ADVANCES_H
 #include FT_TRUETYPE_TABLES_H
 #include <SDL.h>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 #include "system4.h"
 #include "system4/file.h"
@@ -38,7 +41,7 @@
 struct font_ft {
 	struct font super;
 	FT_Face font;
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_MACOS) || defined(__SWITCH__)
 	struct font_ft *fallback;
 #endif
 	unsigned current_size;
@@ -53,8 +56,11 @@ static bool is_half_width(uint32_t code)
 	// ASCII characters
 	if (code < 128)
 		return true;
-	// Latin letters
-	if (0xbf <= code && code <= 0xff && code != 0xd7 && code != 0xf7)
+	// Latin-1 / Latin Extended-A & B letters
+	if (0xbf <= code && code <= 0x024f && code != 0xd7 && code != 0xf7)
+		return true;
+	// Greek and Cyrillic letters
+	if (0x0370 <= code && code <= 0x04ff)
 		return true;
 	// Halfwidth punctuation / katakana
 	if (0xff61 <= code && code <= 0xff9f)
@@ -172,7 +178,7 @@ static void ft_font_set_size(struct font_ft *font, unsigned size)
 
 static struct font_ft *ft_font_for_char(struct font_ft *font, uint32_t code)
 {
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_MACOS) || defined(__SWITCH__)
 	if (font->fallback && !FT_Get_Char_Index(font->font, code)
 			&& FT_Get_Char_Index(font->fallback->font, code))
 		return font->fallback;
@@ -186,13 +192,23 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 
 	// render bitmap
 	bool half_width = is_half_width(code);
-	struct font_ft *font = ft_font_for_char((struct font_ft*)size->font, code);
+	struct font_ft *primary = (struct font_ft*)size->font;
+	struct font_ft *font = ft_font_for_char(primary, code);
 	// Rasterize at the supersampled size; every raster-pixel quantity below
 	// (cell width, emboldening strength) scales with it.
 	int ss = gfx_get_render_scale();
 	unsigned px = (unsigned)size->size * ss;
 	ft_font_set_size(font, px);
-	if (FT_Load_Char(font->font, code, FT_LOAD_RENDER)) {
+	FT_Error err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_MACOS) || defined(__SWITCH__)
+	if (err && primary->fallback && font != primary->fallback
+			&& FT_Get_Char_Index(primary->fallback->font, code)) {
+		font = primary->fallback;
+		ft_font_set_size(font, px);
+		err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
+	}
+#endif
+	if (err) {
 		WARNING("Failed to load glyph for codepoint 0x%x", code);
 		return false;
 	}
@@ -205,7 +221,13 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 				x_ppem = 1;
 			if (!FT_Set_Pixel_Sizes(font->font, x_ppem, px)) {
 				font->current_size = 0;
-				FT_Load_Char(font->font, code, FT_LOAD_RENDER);
+				if (FT_Load_Char(font->font, code, FT_LOAD_RENDER)) {
+					ft_font_set_size(font, size->size);
+					if (FT_Load_Char(font->font, code, FT_LOAD_RENDER)) {
+						WARNING("Failed to reload glyph for codepoint 0x%x", code);
+						return false;
+					}
+				}
 			}
 		}
 	}
@@ -267,15 +289,28 @@ static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,
 
 	FT_UInt index = FT_Get_Char_Index(font->font, code);
 
-	FT_Fixed advance;
-	FT_Get_Advance(font->font, index, FT_LOAD_DEFAULT, &advance);
+	FT_Fixed advance = 0;
+	FT_Error err = FT_Get_Advance(font->font, index, FT_LOAD_DEFAULT, &advance);
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_MACOS) || defined(__SWITCH__)
+	if (err && primary->fallback && font != primary->fallback) {
+		FT_UInt fb_index = FT_Get_Char_Index(primary->fallback->font, code);
+		if (fb_index) {
+			font = primary->fallback;
+			index = fb_index;
+			ft_font_set_size(font, size->size);
+			err = FT_Get_Advance(font->font, index, FT_LOAD_DEFAULT, &advance);
+		}
+	}
+#endif
+	if (err)
+		return 0.f;
 
 	if (!FT_HAS_KERNING(font->font) || ft_font_for_char(primary, code_next) != font) {
 		return advance / 65536.f;
 	}
 
 	FT_UInt next_index = FT_Get_Char_Index(font->font, code_next);
-	FT_Vector delta;
+	FT_Vector delta = {0, 0};
 	FT_Get_Kerning(font->font, index, next_index, FT_KERNING_DEFAULT, &delta);
 
 	return (advance / 65536.f) + (delta.x / 64.f);
@@ -365,7 +400,7 @@ static void select_gbk_ttc_face(const char *path, const FT_Byte *mem, FT_Long me
 	}
 }
 
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_MACOS)
 // Replaces *face_io with the face in a font collection whose PostScript name
 // is ps_name. Returns false if the collection has no such face.
 static bool select_named_ttc_face(const char *path, const char *ps_name, FT_Face *face_io)
@@ -388,10 +423,87 @@ static bool select_named_ttc_face(const char *path, const char *ps_name, FT_Face
 	}
 	return false;
 }
+#endif
 
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_MACOS) || defined(__SWITCH__)
 void ft_font_set_fallback(struct font *font, struct font *fallback)
 {
 	((struct font_ft*)font)->fallback = (struct font_ft*)fallback;
+}
+#endif
+
+#ifdef __SWITCH__
+static struct font *load_switch_shared_face(PlSharedFontType type)
+{
+	PlFontData data;
+	if (R_FAILED(plGetSharedFontByType(&data, type)) || !data.address || !data.size)
+		return NULL;
+	struct font_ft *font = xcalloc(1, sizeof(struct font_ft));
+	if (FT_New_Memory_Face(ft_lib, (const FT_Byte *)data.address, (FT_Long)data.size, 0, &font->font)) {
+		free(font);
+		return NULL;
+	}
+	if (!font->font->charmap) {
+		FT_Done_Face(font->font);
+		free(font);
+		return NULL;
+	}
+	font->super.get_size = ft_font_get_size;
+	font->super.get_actual_size = ft_font_get_actual_size;
+	font->super.get_actual_size_round_down = ft_font_get_actual_size;
+	font->super.get_glyph = ft_font_get_glyph;
+	font->super.size_char = ft_font_size_char;
+	font->super.size_char_kerning = ft_font_size_char_kerning;
+	return &font->super;
+}
+
+struct font *ft_font_load_switch_shared(bool prefer_sc)
+{
+	static bool pl_attempted = false;
+	static bool pl_open = false;
+	if (!pl_attempted) {
+		pl_attempted = true;
+		pl_open = R_SUCCEEDED(plInitialize(PlServiceType_User));
+	}
+	if (!pl_open)
+		return NULL;
+	static const PlSharedFontType sc_order[] = {
+		PlSharedFontType_ChineseSimplified,
+		PlSharedFontType_ExtChineseSimplified,
+		PlSharedFontType_Standard,
+		PlSharedFontType_ChineseTraditional,
+		PlSharedFontType_KO,
+	};
+	static const PlSharedFontType jp_order[] = {
+		PlSharedFontType_Standard,
+		PlSharedFontType_ChineseSimplified,
+		PlSharedFontType_ExtChineseSimplified,
+		PlSharedFontType_ChineseTraditional,
+		PlSharedFontType_KO,
+	};
+	const PlSharedFontType *order = prefer_sc ? sc_order : jp_order;
+	size_t count = prefer_sc
+		? (sizeof(sc_order) / sizeof(*sc_order))
+		: (sizeof(jp_order) / sizeof(*jp_order));
+	struct font *primary = NULL;
+	size_t primary_idx = 0;
+	for (size_t i = 0; i < count; i++) {
+		primary = load_switch_shared_face(order[i]);
+		if (primary) {
+			primary_idx = i;
+			break;
+		}
+	}
+	if (!primary)
+		return NULL;
+	for (size_t i = primary_idx + 1; i < count; i++) {
+		struct font *fb = load_switch_shared_face(order[i]);
+		if (fb) {
+			ft_font_set_fallback(primary, fb);
+			break;
+		}
+	}
+	return primary;
 }
 #endif
 
@@ -418,7 +530,7 @@ void ft_font_fini(void)
 
 static struct font *load_font_file(const char *path, const char *ps_name)
 {
-#if !defined(ALICEHUB_IOS) && !defined(ALICEHUB_MACOS)
+#if !defined(ALICEHUB_IOS) && !defined(ALICEHUB_LINUX) && !defined(ALICEHUB_MACOS)
 	(void)ps_name;
 #endif
 	if (path[0] == '/' && !file_exists(path))
@@ -472,7 +584,7 @@ static struct font *load_font_file(const char *path, const char *ps_name)
 		free(font);
 		return NULL;
 	}
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_MACOS)
 	if (ps_name) {
 		if (!select_named_ttc_face(path, ps_name, &font->font)) {
 			FT_Done_Face(font->font);
@@ -486,6 +598,7 @@ static struct font *load_font_file(const char *path, const char *ps_name)
 
 	if (!font->font->charmap) {
 		WARNING("Font '%s' doesn't contain unicode charmap", path);
+		FT_Done_Face(font->font);
 #ifdef __ANDROID__
 		free(buf);
 #endif
@@ -507,7 +620,7 @@ struct font *ft_font_load(const char *path)
 {
 	if (!path || !path[0])
 		return NULL;
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_MACOS)
 	const char *sep = strrchr(path, '#');
 	if (!sep || sep == path || !sep[1] || file_exists(path))
 		return load_font_file(path, NULL);

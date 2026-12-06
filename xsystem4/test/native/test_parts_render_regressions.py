@@ -9,9 +9,11 @@ Run: python3 xsystem4/test/native/test_parts_render_regressions.py
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_vm_reign_regressions import compile_and_run
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -216,6 +218,13 @@ static void gfx_copy_height_blur(Texture *d, int dx, int dy, Texture *s, int sx,
                                 int w, int h, int r) { blur(d,dx,dy,s,sx,sy,w,h,r,true); }
 static void gfx_copy_width_blur(Texture *d, int dx, int dy, Texture *s, int sx, int sy,
                                int w, int h, int r) { blur(d,dx,dy,s,sx,sy,w,h,r,false); }
+static void gfx_blur_rgb_to_fresh(Texture *d, Texture *s, int r, bool vertical) {
+    assert(s->handle != d->handle && d->w == s->w && d->h == s->h);
+    // Preserve source alpha in the fresh destination texture, matching box_blur_shader blur_mode=1.
+    for (int i = 0; i < s->w * s->h; i++)
+        d->pixels[i * 4 + 3] = s->pixels[i * 4 + 3];
+    blur(d, 0, 0, s, 0, 0, s->w, s->h, r, vertical);
+}
 static int grays;
 static void gfx_copy_grayscale(Texture *d, int dx, int dy, Texture *s, int sx, int sy,
                                int w, int h) {
@@ -337,6 +346,17 @@ static void test_blur(void) {
              full?7:4, full?5:3, 1, vertical);
         assert(build_blur_filter(&cp, &op, vertical));
         assert(!memcmp(expected.pixels, cp.common.texture.pixels, sizeof original));
+        // Format-preserving full-texture blur (RGB pixel-only target) keeps the original handle!
+        if (full) {
+            struct parts_construction_process cp_rgb = {0};
+            gfx_init_texture_blank(&cp_rgb.common.texture, 7, 5);
+            memcpy(cp_rgb.common.texture.pixels, original, sizeof original);
+            int rgb_handle = cp_rgb.common.texture.handle;
+            assert(build_blur_filter_ex(&cp_rgb, &op, vertical, true));
+            assert(cp_rgb.common.texture.handle == rgb_handle);
+            assert(!memcmp(expected.pixels, cp_rgb.common.texture.pixels, sizeof original));
+            gfx_delete_texture(&cp_rgb.common.texture);
+        }
         // A zero radius or empty rect does not allocate/copy or touch the target.
         int before = allocated;
         op.blur = 0;
@@ -348,6 +368,38 @@ static void test_blur(void) {
     struct parts_construction_process missing = {0};
     struct parts_cp_filter op = {0, 0, 7, 5, 2, true};
     assert(!build_blur_filter(&missing, &op, false));
+    // Paired full-texture H+V blur: 1 temp alloc, exact match to sequential H then V blur.
+    {
+        struct parts_construction_process cp = {0};
+        gfx_init_texture_blank(&cp.common.texture, 7, 5);
+        unsigned char original[7*5*4];
+        for (int i = 0; i < 7*5*4; i++) original[i] = cp.common.texture.pixels[i] = (i * 19 + 7) % 251;
+        Texture mid = {0}, expected = {0}, src = {0};
+        gfx_init_texture_blank(&src, 7, 5);
+        gfx_init_texture_blank(&mid, 7, 5);
+        gfx_init_texture_blank(&expected, 7, 5);
+        memcpy(src.pixels, original, sizeof original);
+        memcpy(mid.pixels, original, sizeof original);
+        memcpy(expected.pixels, original, sizeof original);
+        blur(&mid, 0, 0, &src, 0, 0, 7, 5, 2, false);
+        blur(&expected, 0, 0, &mid, 0, 0, 7, 5, 1, true);
+
+        struct parts_cp_filter op_h = {0, 0, 7, 5, 2, true};
+        struct parts_cp_filter op_v = {0, 0, 7, 5, 1, false};
+        assert(blur_op_is_full_texture(&cp, &op_h));
+        assert(blur_op_is_full_texture(&cp, &op_v));
+        int alloc_before = allocated;
+        int handle_before = cp.common.texture.handle;
+        assert(build_blur_filter_pair(&cp, &op_h, false, &op_v, true));
+        assert(allocated == alloc_before + 1);
+        assert(cp.common.texture.handle == handle_before);
+        assert(!memcmp(expected.pixels, cp.common.texture.pixels, sizeof original));
+
+        gfx_delete_texture(&cp.common.texture);
+        gfx_delete_texture(&expected);
+        gfx_delete_texture(&mid);
+        gfx_delete_texture(&src);
+    }
     assert(allocated == deleted);
 }
 static void test_gray(void) {
@@ -388,8 +440,10 @@ class PartsRenderingTests(unittest.TestCase):
         code = r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
 enum { GL_ONE, GL_ZERO };
 enum { PARTS_CP_DRAW_CUT_CG, PARTS_CP_ALPHA_BLEND_CUT_CG };
+typedef struct { uint8_t r, g, b, a; } SDL_Color;
 typedef struct { int handle, w, h; float alpha; } Texture;
 struct parts_construction_process { struct { Texture texture; } common; };
 struct parts_cp_cut_cg { int cg_name, dx, dy, dw, dh, sx, sy, sw, sh; };
@@ -401,8 +455,15 @@ static bool game_okusama;
 static Texture source = {1, 64, 220, 1.0f};
 static bool source_alpha_enabled;
 static float under_alpha;
+static int blank_inits, rgba_inits;
 static Texture *cproc_get_cached_texture(int name) { return name ? &source : 0; }
 static void gfx_init_texture_blank(Texture *dst, int w, int h) {
+    blank_inits++;
+    *dst = (Texture){2, w, h, 0};
+}
+static void gfx_init_texture_rgba(Texture *dst, int w, int h, SDL_Color c) {
+    assert(c.r == 0 && c.g == 0 && c.b == 0 && c.a == 0);
+    rgba_inits++;
     *dst = (Texture){2, w, h, 0};
 }
 static void gfx_copy_with_alpha_map(Texture *dst, int dx, int dy, Texture *src,
@@ -434,19 +495,22 @@ static void gfx_copy_stretch_blend_amap(Texture *dst, int dx, int dy, int dw, in
             'src/parts/construction.c', 'build_draw_cut_cg'
         ) + r'''
 int main(void) {
-    struct parts_construction_process cproc = { .common.texture.handle = 1 };
+    struct parts_construction_process cproc = { .common.texture = { .handle = 1, .w = 64, .h = 220 } };
     struct parts_cp_op cmd = { PARTS_CP_ALPHA_BLEND_CUT_CG, {1, 2, 3, 32, 110, 4, 5, 0, 0} };
     assert(build_draw_cut_cg(&cproc, &cmd) && cproc.common.texture.alpha == 0);
     game_okusama = true;
     cmd.type = PARTS_CP_DRAW_CUT_CG;
     assert(build_draw_cut_cg(&cproc, &cmd) && cproc.common.texture.alpha == 0);
     cmd.type = PARTS_CP_ALPHA_BLEND_CUT_CG;
-    assert(build_draw_cut_cg(&cproc, &cmd) && cproc.common.texture.alpha == 1);
+    assert(build_draw_cut_cg(&cproc, &cmd) && cproc.common.texture.alpha == 1 && blank_inits == 1 && rgba_inits == 0);
     source.alpha = 0.5f;
     cproc.common.texture.alpha = 0;
     assert(build_draw_cut_cg(&cproc, &cmd) && cproc.common.texture.alpha == 0.5f);
     cproc.common.texture.alpha = 0.5f;
     assert(build_draw_cut_cg(&cproc, &cmd) && cproc.common.texture.alpha == 0.75f);
+    // Out-of-bounds target region must zero-initialize under texture via gfx_init_texture_rgba.
+    cproc.common.texture.w = 10;
+    assert(build_draw_cut_cg(&cproc, &cmd) && rgba_inits == 1);
     assert(!source_alpha_enabled);
 }
 '''
@@ -566,6 +630,9 @@ int main(void) {
             function('src/parts/parts.c', 'parts_apply_local_matrix'),
             function('src/hll/PartsEngine.c', 'PartsEngine_SetComponentReverseLR'),
             function('src/hll/PartsEngine.c', 'PartsEngine_SetComponentReverseTB'),
+            function('src/parts/construction.c', 'blur_op_is_full_texture'),
+            function('src/parts/construction.c', 'build_blur_filter_pair'),
+            function('src/parts/construction.c', 'build_blur_filter_ex'),
             function('src/parts/construction.c', 'build_blur_filter'),
             function('src/parts/construction.c', 'build_gray_filter'),
         ]) + TESTS
@@ -633,6 +700,7 @@ static bool mouse_focus, keyboard_focus, kbd_ctrl_down;
 static atomic_bool touch_ctrl_skip;
 static bool kbd_key_state[256], sdl_mouse_down[8], key_state[256];
 static bool multi_touch_active, two_finger_tap_candidate, two_finger_scrolled, synthetic_mouse_warped;
+static int touch_press_id = 0;
 static int cleared_touch_fingers = 0;
 static int restored, foreground, swaps, traces, recovered, backup_released;
 static bool next_recover_result = false;
@@ -653,6 +721,7 @@ static bool gfx_release_context_backup_if_ready(void) {
 static void mixer_set_app_backgrounded(bool v) { (void)v; }
 static void mixer_set_window_focus(bool v) { (void)v; }
 static void clear_active_touch_fingers(void) { cleared_touch_fingers++; }
+static void release_long_touch_ctrl(void) {}
 static void reset_gamepad_transient_state(void) {}
 static void reset_movie_hold_state(void) {}
 ''' + '\n'.join([
@@ -755,6 +824,7 @@ static Uint32 fake_ticks = 0;
 static int bg_calls = 0, fg_calls = 0, restore_calls = 0;
 static bool kbd_ctrl_down, kbd_key_state[256], sdl_mouse_down[8], key_state[256];
 static bool multi_touch_active, two_finger_tap_candidate, two_finger_scrolled, synthetic_mouse_warped;
+static int touch_press_id = 0;
 static int cleared_touch_fingers = 0;
 static atomic_bool touch_ctrl_skip = false;
 static bool s_android_in_background = false;
@@ -789,6 +859,7 @@ static void gfx_android_on_foreground(void) { s_android_in_background = false; f
 static void gfx_restore_window(void) { restore_calls++; }
 static void gfx_trace_resume(const char *p) { (void)p; }
 static void clear_active_touch_fingers(void) { cleared_touch_fingers++; }
+static void release_long_touch_ctrl(void) {}
 static void reset_gamepad_transient_state(void) {}
 static void reset_movie_hold_state(void) {}
 static void mixer_set_app_backgrounded(bool v) { (void)v; }
@@ -857,7 +928,7 @@ typedef unsigned short GLushort;
 typedef uint8_t GLboolean;
 enum {
     GL_ARRAY_BUFFER = 1, GL_ELEMENT_ARRAY_BUFFER, GL_STATIC_DRAW, GL_FLOAT, GL_FALSE,
-    GL_UNSIGNED_SHORT, GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP,
+    GL_UNSIGNED_SHORT, GL_TEXTURE0, GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP,
     GL_TEXTURE_CUBE_MAP_POSITIVE_Z, GL_TEXTURE_CUBE_MAP_NEGATIVE_X,
     GL_TEXTURE_CUBE_MAP_NEGATIVE_Z, GL_TEXTURE_CUBE_MAP_POSITIVE_X,
     GL_TEXTURE_CUBE_MAP_NEGATIVE_Y, GL_TEXTURE_CUBE_MAP_POSITIVE_Y,
@@ -867,17 +938,24 @@ enum {
     GL_RENDERBUFFER, GL_DEPTH_COMPONENT16,
     DTX_SKYBOX = 5, DTX_NR_CELL_TEXTURE_TYPES = 7, DRAW_FIELD = 3, DRAW_DUNGEON_14 = 2
 };
+typedef struct { uint8_t r, g, b, a; } SDL_Color;
 typedef struct texture { GLuint handle; int w, h; bool opaque; uint32_t ctx_gen; } Texture;
 struct shader { GLuint program, world_transform, view_transform, texture; GLint vertex_pos, vertex_uv; void (*prepare)(void*, void*); };
 struct dtx { int nr_columns; };
 struct polyobj { int nr_textures; };
-struct dgn { int size_y; };
-struct cg { struct { int w, h; bool has_alpha; } metrics; uint8_t pixels[4]; };
+struct dgn_cell { int walked; };
+struct dgn { uint32_t size_x, size_y, size_z; struct dgn_cell *cells; };
+static struct dgn_cell *dgn_cell_at(struct dgn *d, uint32_t x, uint32_t y, uint32_t z) {
+    return d->cells ? &d->cells[(y * d->size_z + z) * d->size_x + x] : NULL;
+}
+struct cg { struct { int w, h; bool has_alpha; } metrics; uint8_t *pixels; };
+static uint8_t dummy_cg_pixels[4] = { 255, 255, 255, 255 };
 struct dungeon_map { Texture *textures; int nr_textures; };
 struct vertex { float x, y, z, u, v; };
 static GLuint next_id = 1000;
 static int gl_delete_calls = 0;
 static int map_init_calls = 0;
+static int map_reveal_calls = 0;
 static bool remap_succeeds = true;
 static void glGenVertexArrays(int n, GLuint *p) { for (int i = 0; i < n; i++) p[i] = ++next_id; }
 static void glGenBuffers(int n, GLuint *p) { for (int i = 0; i < n; i++) p[i] = ++next_id; }
@@ -888,6 +966,7 @@ static void glBindBuffer(GLenum t, GLuint b) { (void)t; (void)b; }
 static void glBufferData(GLenum t, GLsizeiptr s, const void *d, GLenum u) { (void)t; (void)s; (void)d; (void)u; }
 static void glEnableVertexAttribArray(GLuint i) { (void)i; }
 static void glVertexAttribPointer(GLuint i, GLint s, GLenum t, GLboolean n, GLsizei st, const void *p) { (void)i; (void)s; (void)t; (void)n; (void)st; (void)p; }
+static void glActiveTexture(GLenum u) { (void)u; }
 static int last_skybox_indices[6] = { -1, -1, -1, -1, -1, -1 };
 static int skybox_load_pos = 0;
 static bool in_cubemap_bind = false;
@@ -915,9 +994,16 @@ static struct cg *dtx_create_cg(struct dtx *d, int type, int idx) {
     if (type == DTX_SKYBOX && in_cubemap_bind) {
         last_skybox_indices[skybox_load_pos % 6] = idx;
         skybox_load_pos++;
-        return calloc(1, sizeof(struct cg));
+        struct cg *cg = calloc(1, sizeof(struct cg));
+        cg->metrics.w = 1; cg->metrics.h = 1; cg->pixels = dummy_cg_pixels;
+        return cg;
     }
-    return idx == 0 ? calloc(1, sizeof(struct cg)) : NULL;
+    if (idx == 0) {
+        struct cg *cg = calloc(1, sizeof(struct cg));
+        cg->metrics.w = 1; cg->metrics.h = 1; cg->pixels = dummy_cg_pixels;
+        return cg;
+    }
+    return NULL;
 }
 static void cg_free(struct cg *cg) { free(cg); }
 static struct polyobj *polyobj_load(const char *p) { (void)p; struct polyobj *po = calloc(1, sizeof(*po)); po->nr_textures = 1; return po; }
@@ -927,7 +1013,7 @@ static bool gfx_remap_texture(Texture *t) {
     if (!remap_succeeds) { t->handle = 0; return false; }
     t->handle = ++next_id; return true;
 }
-static void gfx_init_texture_blank(Texture *t, int w, int h) { t->handle = ++next_id; t->w = w; t->h = h; }
+static void gfx_init_texture_rgba(Texture *t, int w, int h, SDL_Color c) { (void)c; t->handle = ++next_id; t->w = w; t->h = h; }
 static GLuint *load_event_textures(int *n) { *n = 2; GLuint *tx = xcalloc(2, sizeof(GLuint)); glGenTextures(2, tx); return tx; }
 
 struct skybox { struct shader shader; GLint proj_transform; GLuint vao, attr_buffer, index_buffer, texture; int nr_indices; int texture_set; };
@@ -958,6 +1044,7 @@ struct dungeon_context {
     struct dungeon_renderer *renderer; Texture texture; GLuint depth_buffer;
 };
 static void dungeon_map_init(struct dungeon_context *ctx) { map_init_calls++; ctx->map->textures[0].handle = ++next_id; }
+static void dungeon_map_reveal(struct dungeon_context *ctx, int x, int y, int z, bool redraw) { (void)ctx; (void)x; (void)y; (void)z; (void)redraw; map_reveal_calls++; }
 static void prepare_raster_shader(void *j, void *d) { (void)j; (void)d; }
 static void load_raster_shader(struct raster_shader *s) { gfx_load_shader(&s->s, "", ""); (void)prepare_raster_shader; }
 static void init_material(struct material *m, struct cg *cg) { (void)cg; glGenTextures(1, &m->texture); }
@@ -1063,7 +1150,7 @@ struct pol_mesh { char *name; uint32_t material; };
 struct pol { uint32_t nr_materials; struct pol_material_group *materials; uint32_t nr_meshes; struct pol_mesh **meshes; };
 struct mesh { char *name; GLuint vao, attr_buffer, index_buffer; int nr_vertices, nr_indices, material; };
 struct material { int nr_color_maps; GLuint *color_maps; GLuint specular_map, alpha_map, light_map, normal_map, blend_texture; };
-struct model { char *path; int nr_meshes; struct mesh *meshes; int nr_materials; struct material *materials; uint8_t sphere_color[4]; };
+struct model { char *path; int nr_meshes; struct mesh *meshes; int nr_materials; struct material *materials; int nr_bones; uint8_t sphere_color[4]; };
 struct billboard_texture { GLuint texture; bool has_alpha; };
 struct pae_object { struct model *model; };
 struct pae { char *path; struct hash_table *textures; int nr_objects; struct pae_object *objects; };
@@ -1073,24 +1160,29 @@ struct s3de { char *path; struct hash_table *textures; int nr_objects; struct s3
 struct s3de_tex_reset_ctx { struct s3de *s3de; struct archive *aar; };
 struct RE_back_cg { int no; struct string *name; Texture texture; };
 struct RE_renderer { int dummy; };
-struct RE_instance { struct model *model; mat3x4 *bone_transforms; GLuint bone_transforms_ubo; struct RE_instance *shadow_volume_instance; };
+struct RE_instance { struct model *model; mat3x4 *bone_transforms; GLuint bone_transforms_texture; bool bones_dirty; struct RE_instance *shadow_volume_instance; };
 struct RE_plugin {
     enum RE_plugin_version version; struct archive *aar; struct hash_table *model_cache; struct hash_table *effect_cache;
     struct RE_instance **instances; int nr_instances;
     struct RE_back_cg back_cg[RE_NR_BACK_CGS]; struct RE_renderer *renderer;
 };
-enum { GL_UNIFORM_BUFFER = 1, GL_DYNAMIC_DRAW, GL_TEXTURE_2D, GL_RGBA, GL_UNSIGNED_BYTE };
+enum {
+    GL_UNIFORM_BUFFER = 1, GL_DYNAMIC_DRAW, GL_TEXTURE_2D, GL_TEXTURE0,
+    GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T,
+    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_NEAREST, GL_CLAMP_TO_EDGE,
+    GL_RGBA, GL_RGBA32F, GL_UNSIGNED_BYTE, GL_FLOAT
+};
 static GLuint next_id = 2000;
 static int gl_delete_calls = 0;
 static int billboard_path_reloads = 0, back_cg_no_reloads = 0, back_cg_name_reloads = 0;
 static int pol_mat_reloads = 0, pol_mesh_resets = 0;
 static void *xmalloc(size_t n) { return malloc(n ? n : 1); }
-static void glGenBuffers(int n, GLuint *p) { for (int i = 0; i < n; i++) p[i] = ++next_id; }
-static void glBindBuffer(GLenum t, GLuint b) { (void)t; (void)b; }
-static void glBufferData(GLenum t, GLsizeiptr s, const void *d, GLenum u) { (void)t; (void)s; (void)d; (void)u; }
 static void glGenTextures(int n, GLuint *p) { for (int i = 0; i < n; i++) p[i] = ++next_id; }
+static void glActiveTexture(GLenum t) { (void)t; }
 static void glBindTexture(GLenum t, GLuint tx) { (void)t; (void)tx; }
+static void glTexParameteri(GLenum t, GLenum p, GLint v) { (void)t; (void)p; (void)v; }
 static void glTexImage2D(GLenum t, GLint l, GLint ifmt, GLsizei w, GLsizei h, GLint b, GLenum fmt, GLenum tp, const void *px) { (void)t; (void)l; (void)ifmt; (void)w; (void)h; (void)b; (void)fmt; (void)tp; (void)px; }
+static void glTexSubImage2D(GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum tp, const void *px) { (void)t; (void)l; (void)x; (void)y; (void)w; (void)h; (void)fmt; (void)tp; (void)px; }
 static void ht_foreach(struct hash_table *ht, void(*fun)(struct ht_slot*, void*), void *data) {
     for (int i = 0; i < ht->count; i++) fun(&ht->slots[i], data);
 }
@@ -1133,7 +1225,8 @@ static void reset_pol_mesh_gl(struct model *m, struct pol_mesh *pm, uint32_t gi,
             function('src/3d/particle.c', 'void pae_reset_gl'),
             function('src/3d/s3de.c', 'static void reset_s3de_texture_cb'),
             function('src/3d/s3de.c', 'void s3de_reset_gl'),
-            function('src/3d/reign.c', 'static void init_instance_bone_ubo'),
+            function('src/3d/reign.c', 'static void init_bone_transforms_identity'),
+            function('src/3d/reign.c', 'static void init_instance_bone_texture'),
             function('src/3d/reign.c', 'static void reset_cached_model_cb'),
             function('src/3d/reign.c', 'static void reset_cached_effect_cb'),
             function('src/3d/reign.c', 'static void reset_instance_gl'),
@@ -1159,7 +1252,7 @@ int main(void) {
 
     mat3x4 bone_buf;
     struct RE_instance shvol = { .model = &sphere };
-    struct RE_instance inst = { .bone_transforms = &bone_buf, .bone_transforms_ubo = 92, .shadow_volume_instance = &shvol };
+    struct RE_instance inst = { .bone_transforms = &bone_buf, .bone_transforms_texture = 92, .shadow_volume_instance = &shvol };
     struct RE_instance *inst_arr[1] = { &inst };
     struct hash_table model_ht = { .slots = { { .key = "m0", .value = &sphere }, { .key = "m1", .value = &pol_model } }, .count = 2 };
     struct hash_table effect_ht = { .slots = { { .key = "e", .value = &pae } }, .count = 1 };
@@ -1177,7 +1270,7 @@ int main(void) {
     assert(sphere_mat.color_maps && sphere_mat.color_maps[0] >= 2000);
     assert(pol_mat_reloads == 1 && pol_mesh_resets == 1);
     assert(pol_mesh.vao >= 2000 && pol_mesh.attr_buffer >= 2000 && pol_mat.color_maps && pol_mat.color_maps[0] >= 2000);
-    assert(inst.bone_transforms_ubo >= 2000);
+    assert(inst.bone_transforms_texture >= 2000);
     assert(pae_bt.texture >= 2000);
     assert(billboard_path_reloads == 1 && back_cg_no_reloads == 1 && back_cg_name_reloads == 1);
 
@@ -1329,7 +1422,7 @@ int main(void) {
 
     def test_save_flags_have_version_gate(self):
         save = (ROOT / 'src/parts/save.c').read_text()
-        self.assertIn('#define CURRENT_SAVE_VERSION 33', save)
+        self.assertIn('#define CURRENT_SAVE_VERSION 36', save)
         for axis in ('lr', 'tb'):
             self.assertIn(f'iarray_write(w, parts->reverse_{axis});', save)
             self.assertIn(f'parts->reverse_{axis} = version >= 32 ? !!iarray_read(r) : false;', save)
@@ -1340,8 +1433,10 @@ int main(void) {
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 typedef unsigned int GLenum;
 typedef float mat4[4][4];
@@ -1370,7 +1465,7 @@ static void run_draw_shader(struct shader *s, Texture *dst, Texture *src, mat4 m
 static void restore_blend_mode(void) { restore_calls++; }
 
 static bool sys4_text_is_gbk = false;
-static struct { int face; } font_metrics;
+static struct { int face; char name[128]; } font_metrics;
 static int font_warnings = 0;
 static const char *display_sjis0(const char *s) { return s; }
 static void sys_warning(const char *fmt, ...) { (void)fmt; font_warnings++; }

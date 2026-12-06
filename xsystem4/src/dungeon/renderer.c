@@ -31,6 +31,7 @@
 #include "dungeon/skybox.h"
 #include "gfx/gfx.h"
 #include "sact.h"
+#include "vm.h"
 
 enum {
 	COLOR_TEXTURE_UNIT,
@@ -309,6 +310,7 @@ struct material {
 static void init_material(struct material *m, struct cg *cg)
 {
 	glGenTextures(1, &m->texture);
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, m->texture);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, cg->metrics.w, cg->metrics.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, cg->pixels);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -922,7 +924,7 @@ static void draw_cell(struct dungeon_renderer *r, struct dgn_cell *cell, bool re
 	if (r->draw_event_markers && cell->floor_event && !render_opaque) {
 		const struct marker_info *info = get_marker_info(r, cell->floor_event);
 		if (info) {
-			uint32_t t = SDL_GetTicks();
+			uint32_t t = (uint32_t)vm_time();
 			draw_floor_marker(r, info, x, y, z, t);
 			draw_floating_marker(r, info, x, y, z, cell->event_blend_rate, t, view_transform);
 		}
@@ -934,7 +936,10 @@ static void draw_character(struct dungeon_renderer *r, struct drawfield_characte
 	if (!chara->show || chara->sprite <= 0)
 		return;
 	struct sact_sprite *sp = sact_try_get_sprite(chara->sprite);
-	if (!sp || !sp->texture.handle)
+	if (!sp)
+		return;
+	Texture *tex = sprite_get_texture(sp);
+	if (!tex || !tex->handle)
 		return;
 
 	if (chara->cols <= 0) chara->cols = 1;
@@ -952,7 +957,7 @@ static void draw_character(struct dungeon_renderer *r, struct drawfield_characte
 	glm_mat4_pick3t(view_mat, r_bill);
 	glm_mat4_ins3(r_bill, m);
 
-	draw(r, r->wall_geometry, sp->texture.handle, m);
+	draw(r, r->wall_geometry, tex->handle, m);
 }
 
 struct character_z {
@@ -1000,6 +1005,8 @@ static void draw_characters(struct dungeon_renderer *r, struct drawfield_charact
 
 void dungeon_renderer_render(struct dungeon_renderer *r, struct dgn_cell **cells, int nr_cells, struct drawfield_character *characters, mat4 view_transform, mat4 proj_transform)
 {
+	GLboolean blend_enabled = glIsEnabled(GL_BLEND);
+
 	glUseProgram(r->shader.program);
 	glUniformMatrix4fv(r->shader.view_transform, 1, GL_FALSE, view_transform[0]);
 	glUniformMatrix4fv(r->proj_transform, 1, GL_FALSE, proj_transform[0]);
@@ -1016,7 +1023,7 @@ void dungeon_renderer_render(struct dungeon_renderer *r, struct dgn_cell **cells
 	glUseProgram(r->shader.program);
 
 	glEnable(GL_BLEND);
-	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
 
 	// DrawField: draw characters.
 	draw_characters(r, characters, view_transform);
@@ -1025,6 +1032,9 @@ void dungeon_renderer_render(struct dungeon_renderer *r, struct dgn_cell **cells
 	for (int i = nr_cells - 1; i >= 0; i--)
 		draw_cell(r, cells[i], false, view_transform);
 
+	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+	if (!blend_enabled)
+		glDisable(GL_BLEND);
 	glActiveTexture(GL_TEXTURE0);
 	glUseProgram(0);
 }
@@ -1052,7 +1062,7 @@ static void prepare_raster_shader(struct gfx_render_job *job, void *data)
 	struct dungeon_renderer *r = data;
 	float width = job->world_transform[0];
 	glUniform1f(r->raster_shader.amp, width != 0.0f ? r->raster_amp / width : 0.0f);
-	glUniform1f(r->raster_shader.t, SDL_GetTicks() / 1000.f);
+	glUniform1f(r->raster_shader.t, (uint32_t)vm_time() / 1000.f);
 }
 
 static void load_raster_shader(struct raster_shader *s)
@@ -1069,6 +1079,9 @@ void dungeon_renderer_run_post_processing(struct dungeon_renderer *r, struct tex
 	// (rendered by dungeon_renderer_render) is bottom-up (the first pixel is at
 	// the bottom-left), but sprite textures are top-down (the first pixel is at
 	// the top-left).
+	if (!r || !src || !dst || !src->handle || !dst->handle ||
+	    src->w <= 0 || src->h <= 0 || dst->w <= 0 || dst->h <= 0)
+		return;
 
 	if (r->raster_scroll) {
 		mat4 mw_transform = MAT4(
@@ -1086,9 +1099,13 @@ void dungeon_renderer_run_post_processing(struct dungeon_renderer *r, struct tex
 			.view_transform = wv_transform[0],
 			.data = r
 		};
+		GLboolean blend_enabled = glIsEnabled(GL_BLEND);
+		glDisable(GL_BLEND);
 		GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, dst->w, dst->h);
 		gfx_render(&job);
 		gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+		if (blend_enabled)
+			glEnable(GL_BLEND);
 	} else {
 		gfx_copy_reverse_UD(dst, 0, 0, src, 0, 0, src->w, src->h);
 	}

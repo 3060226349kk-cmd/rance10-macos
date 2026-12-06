@@ -98,7 +98,7 @@ void screenshot_save(void)
 }
 
 #else
-#if defined(__SWITCH__)
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 #include "hub/runtime_menu_engines.h"
 
 void screenshot_save(void)
@@ -118,12 +118,7 @@ void screenshot_save(void)
 
 void screenshot_save(void)
 {
-	char *name = alicehub_macos_default_screenshot_path();
-	if (!name)
-		return;
-	gfx_save_texture(gfx_main_surface(), name, ALCG_PNG);
-	NOTICE("Screenshot saved to %s", name);
-	free(name);
+	alicehub_macos_request_screenshot(NULL);
 }
 
 #else
@@ -245,5 +240,5 @@ void screenshot_save(void)
 	free(name);
 }
 
-#endif // __ANDROID__ || __SWITCH__
+#endif // __ANDROID__ || ALICEHUB_RUNTIME_MENU || __SWITCH__
 #endif // _WIN32

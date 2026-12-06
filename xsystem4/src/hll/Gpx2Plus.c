@@ -343,7 +343,7 @@ static void Gpx2Plus_CopyStretchBlendAMap(int surface, int dx, int dy, int dWidt
 	struct texture *src = get_texture(srcSurface);
 	if (!dst || !src)
 		return;
-	gfx_copy_stretch_amap(dst, dx, dy, dWidth, dHeight, src, sx, sy, sWidth, sHeight);
+	gfx_copy_stretch_blend_amap(dst, dx, dy, dWidth, dHeight, src, sx, sy, sWidth, sHeight);
 }
 
 // void StretchBlendScreen2x2(int nDestSurface, int nDx, int nDy, int nSrcSurface, int nSx, int nSy, int nWidth, int nHeight);
@@ -660,8 +660,10 @@ static void gpx_effect_oscillate(struct gpx_effect_params *e, float progress)
 	int w = e->w, h = e->h;
 
 	if (progress < 1.0) {
-		int delta_x = rand() % (e->w / 10) - (e->w / 20);
-		int delta_y = rand() % (e->h / 10) - (e->h / 20);
+		int rx = e->w / 10;
+		int ry = e->h / 10;
+		int delta_x = rx > 0 ? (rand() % rx) - (e->w / 20) : 0;
+		int delta_y = ry > 0 ? (rand() % ry) - (e->h / 20) : 0;
 		if (delta_x >= 0)
 			dx += delta_x;
 		else
@@ -693,10 +695,20 @@ static int fullscreen_effect(int effect, int dst_surf, int src_surf, int ms)
 	Texture *dst = get_texture(0);
 	Texture *old = get_texture(dst_surf);
 	Texture *new = get_texture(src_surf);
-	for (int i = 0; i < ms; i += 16) {
-		effect_update_texture(effect, dst, old, new, (float)i / (float)ms);
-		Gpx2Plus_Update(0, 0, config.view_width, config.view_height);
-		SDL_Delay(16);
+	if (ms > 0) {
+		uint32_t start = (uint32_t)vm_time();
+		uint32_t t = 0;
+		while (t < (uint32_t)ms) {
+			effect_update_texture(effect, dst, old, new, (float)t / (float)ms);
+			Gpx2Plus_Update(0, 0, config.view_width, config.view_height);
+			uint32_t t2 = (uint32_t)vm_time() - start;
+			if (t2 < t + 16) {
+				vm_sleep((int)(t + 16 - t2));
+				t = (uint32_t)vm_time() - start;
+			} else {
+				t = t2;
+			}
+		}
 	}
 	effect_update_texture(effect, dst, old, new, 1.0);
 	Gpx2Plus_Update(0, 0, config.view_width, config.view_height);
@@ -740,17 +752,45 @@ static int Gpx2Plus_EffectCopy(int effect, int wx, int wy,
 	}
 	gpx_effect_callback effect_func = gpx_effects[effect];
 
-	for (int i = 0; i < totalTime; i += 16) {
-		effect_func(&params, (float)i / (float)totalTime);
-		Gpx2Plus_Update(wx, wy, width, height);
-		SDL_Delay(16);
+	if (totalTime > 0) {
+		uint32_t start = (uint32_t)vm_time();
+		uint32_t t = 0;
+		while (t < (uint32_t)totalTime) {
+			effect_func(&params, (float)t / (float)totalTime);
+			Gpx2Plus_Update(wx, wy, width, height);
+			uint32_t t2 = (uint32_t)vm_time() - start;
+			if (t2 < t + 16) {
+				vm_sleep((int)(t + 16 - t2));
+				t = (uint32_t)vm_time() - start;
+			} else {
+				t = t2;
+			}
+		}
 	}
 	effect_func(&params, 1.0);
 	Gpx2Plus_Update(wx, wy, width, height);
 	return 1;
 }
 
+static void Gpx2Plus_ModuleFini(void)
+{
+	if (surfaces) {
+		for (int i = 0; i < nr_surfaces; i++) {
+			if (surfaces[i])
+				free_surface(surfaces[i]);
+		}
+		free(surfaces);
+		surfaces = NULL;
+	}
+	nr_surfaces = 0;
+	free(msgbuf.text);
+	msgbuf.text = NULL;
+	msgbuf.len = 0;
+	msgbuf.cap = 0;
+}
+
 HLL_LIBRARY(Gpx2Plus,
+			HLL_EXPORT(_ModuleFini, Gpx2Plus_ModuleFini),
 			HLL_EXPORT(Init, Gpx2Plus_Init),
 			HLL_EXPORT(Create, Gpx2Plus_Create),
 			HLL_EXPORT(CreatePixelOnly, Gpx2Plus_CreatePixelOnly),

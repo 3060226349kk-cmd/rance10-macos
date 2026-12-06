@@ -16,6 +16,9 @@
 
 #define VM_PRIVATE
 
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -40,6 +43,9 @@
 #include "savedata.h"
 #include "vm.h"
 #include "vm/heap.h"
+#ifdef ALICEHUB_MACOS
+#include "EnginePlatformMac.h"
+#endif
 #include "vm/page.h"
 #include "vm/v12.h"
 #include "xsystem4.h"
@@ -111,9 +117,17 @@ static bool vm_zero_vector_div_guard(void)
 	const char *name = ain->functions[fno].name;
 	return !strcmp(name, "VECTOR3D@Normalize")
 		|| !strcmp(name, "VECTOR2D@Normalize")
+		|| !strcmp(name, "VECTOR2D@Rotate")
 		|| !strcmp(name, "VECTOR3D@SetLength")
 		|| !strcmp(name, "VECTOR2D@SetLength")
-		|| !strcmp(name, "fxyz_t@Normalize");
+		|| !strcmp(name, "CASVector3D@Normalize")
+		|| !strcmp(name, "CASVector2D@Normalize")
+		|| !strcmp(name, "CASVector3D@SetLength")
+		|| !strcmp(name, "CASVector2D@SetLength")
+		|| !strcmp(name, "fxyz_t@Normalize")
+		|| !strcmp(name, "CParticleObject@SetDirection")
+		|| !strcmp(name, "CPolygonUnitObject@GetDirectionAngle")
+		|| !strcmp(name, "CBillBoardUnitObject@GetDirectionAngle");
 }
 
 static const char *current_instruction_name(void)
@@ -250,6 +264,51 @@ static bool ain_type_is_null_handle(enum ain_data_type dt)
 	}
 }
 
+static const struct ain_type *legacy_array_elem_type(const struct page *p)
+{
+	static const struct ain_type t_int = { .data = AIN_INT, .struc = -1 };
+	static const struct ain_type t_float = { .data = AIN_FLOAT, .struc = -1 };
+	static const struct ain_type t_string = { .data = AIN_STRING, .struc = -1 };
+	static const struct ain_type t_struct = { .data = AIN_STRUCT, .struc = -1 };
+	static const struct ain_type t_func = { .data = AIN_FUNC_TYPE, .struc = -1 };
+	static const struct ain_type t_bool = { .data = AIN_BOOL, .struc = -1 };
+	static const struct ain_type t_long = { .data = AIN_LONG_INT, .struc = -1 };
+	static const struct ain_type t_delegate = { .data = AIN_DELEGATE, .struc = -1 };
+	static const struct ain_type t_arr_int = { .data = AIN_ARRAY_INT, .struc = -1 };
+	static const struct ain_type t_arr_float = { .data = AIN_ARRAY_FLOAT, .struc = -1 };
+	static const struct ain_type t_arr_string = { .data = AIN_ARRAY_STRING, .struc = -1 };
+	static const struct ain_type t_arr_struct = { .data = AIN_ARRAY_STRUCT, .struc = -1 };
+	static const struct ain_type t_arr_func = { .data = AIN_ARRAY_FUNC_TYPE, .struc = -1 };
+	static const struct ain_type t_arr_bool = { .data = AIN_ARRAY_BOOL, .struc = -1 };
+	static const struct ain_type t_arr_long = { .data = AIN_ARRAY_LONG_INT, .struc = -1 };
+	static const struct ain_type t_arr_delegate = { .data = AIN_ARRAY_DELEGATE, .struc = -1 };
+
+	if (p->array.rank > 1) {
+		switch (p->a_type) {
+		case AIN_ARRAY_INT:       return &t_arr_int;
+		case AIN_ARRAY_FLOAT:     return &t_arr_float;
+		case AIN_ARRAY_STRING:    return &t_arr_string;
+		case AIN_ARRAY_STRUCT:    return &t_arr_struct;
+		case AIN_ARRAY_FUNC_TYPE: return &t_arr_func;
+		case AIN_ARRAY_BOOL:      return &t_arr_bool;
+		case AIN_ARRAY_LONG_INT:  return &t_arr_long;
+		case AIN_ARRAY_DELEGATE:  return &t_arr_delegate;
+		default:                  return NULL;
+		}
+	}
+	switch (p->a_type) {
+	case AIN_ARRAY_INT:       return &t_int;
+	case AIN_ARRAY_FLOAT:     return &t_float;
+	case AIN_ARRAY_STRING:    return &t_string;
+	case AIN_ARRAY_STRUCT:    return &t_struct;
+	case AIN_ARRAY_FUNC_TYPE: return &t_func;
+	case AIN_ARRAY_BOOL:      return &t_bool;
+	case AIN_ARRAY_LONG_INT:  return &t_long;
+	case AIN_ARRAY_DELEGATE:  return &t_delegate;
+	default:                  return NULL;
+	}
+}
+
 static const struct ain_type *lookup_expected_var_type(int32_t heap_index, int32_t page_index)
 {
 	if (!ain)
@@ -274,7 +333,7 @@ static const struct ain_type *lookup_expected_var_type(int32_t heap_index, int32
 		case ARRAY_PAGE:
 			if (p->a_type == AIN_ARRAY)
 				return &p->array.element_type;
-			break;
+			return legacy_array_elem_type(p);
 		default:
 			break;
 		}
@@ -578,6 +637,7 @@ static void scenario_jump(int address)
 	call_stack_ptr = 0;
 	instr_ptr = address;
 	dg_callbegin_pending = false;
+	vm_delegate_reset_call_stack();
 }
 
 static void scenario_call(int slot)
@@ -598,6 +658,7 @@ static void scenario_call(int slot)
 	call_stack_ptr = 1;
 	instr_ptr = ain->functions[fno].address;
 	dg_callbegin_pending = false;
+	vm_delegate_reset_call_stack();
 }
 
 static int *lambda_parents;
@@ -777,6 +838,190 @@ static int delegate_return_width(const struct ain_function_type *dg)
 	return ain_return_type_width(&dg->return_type);
 }
 
+static inline bool delegate_slot_valid(int slot)
+{
+	return slot > 0 && page_index_valid(slot);
+}
+
+struct dg_call_frame {
+	int dg_slot;
+	int cursor;
+	int end;
+	int32_t call_depth;
+	int32_t dg_sp;
+};
+
+static struct dg_call_frame *dg_call_stack = NULL;
+static int dg_call_stack_ptr = 0;
+static int dg_call_stack_cap = 0;
+
+struct resumed_dg_frame {
+	int32_t call_depth;
+	uint32_t dg_ip;
+	int callee_fno;
+	int callee_obj;
+};
+
+static struct resumed_dg_frame *resumed_dg_stack = NULL;
+static int resumed_dg_stack_ptr = 0;
+static int resumed_dg_stack_cap = 0;
+
+void vm_delegate_reset_call_stack(void)
+{
+	dg_call_stack_ptr = 0;
+	resumed_dg_stack_ptr = 0;
+}
+
+void vm_delegate_record_resumed_frame(int32_t call_depth, uint32_t dg_ip, int callee_fno, int callee_obj)
+{
+	if (resumed_dg_stack_ptr >= resumed_dg_stack_cap) {
+		int new_cap = resumed_dg_stack_cap ? resumed_dg_stack_cap * 2 : 16;
+		resumed_dg_stack = xrealloc(resumed_dg_stack, (size_t)new_cap * sizeof(*resumed_dg_stack));
+		resumed_dg_stack_cap = new_cap;
+	}
+	resumed_dg_stack[resumed_dg_stack_ptr++] = (struct resumed_dg_frame) {
+		.call_depth = call_depth,
+		.dg_ip = dg_ip,
+		.callee_fno = callee_fno,
+		.callee_obj = callee_obj,
+	};
+}
+
+void vm_delegate_on_remove(struct page *page, int index)
+{
+	if (!page || dg_call_stack_ptr <= 0)
+		return;
+	for (int i = 0; i < dg_call_stack_ptr; i++) {
+		struct dg_call_frame *f = &dg_call_stack[i];
+		if (!page_index_valid(f->dg_slot) || heap[f->dg_slot].page != page)
+			continue;
+		if (index < f->cursor)
+			f->cursor--;
+		if (index < f->end)
+			f->end--;
+	}
+}
+
+static void dg_call_stack_push(int dg_slot, int cursor, int end, int32_t call_depth, int32_t dg_sp)
+{
+	if (dg_call_stack_ptr >= dg_call_stack_cap) {
+		int new_cap = dg_call_stack_cap ? dg_call_stack_cap * 2 : 32;
+		dg_call_stack = xrealloc(dg_call_stack, (size_t)new_cap * sizeof(*dg_call_stack));
+		dg_call_stack_cap = new_cap;
+	}
+	dg_call_stack[dg_call_stack_ptr++] = (struct dg_call_frame) {
+		.dg_slot = dg_slot,
+		.cursor = cursor,
+		.end = end,
+		.call_depth = call_depth,
+		.dg_sp = dg_sp,
+	};
+}
+
+static bool dg_page_entry_matches(const struct page *page, int idx, int obj, int fun)
+{
+	int width = delegate_stride();
+	if (!page || page->type != DELEGATE_PAGE || idx < 0 || (idx + 1) * width > page->nr_vars)
+		return false;
+	int off = idx * width;
+	return page->values[off].i == obj
+		&& page->values[off + 1].i == fun
+		&& (uint32_t)page->values[off + 2].i == heap_get_seq(obj);
+}
+
+static bool dg_page_contains_target(const struct page *page, int obj, int fun)
+{
+	int width = delegate_stride();
+	if (!page || page->type != DELEGATE_PAGE)
+		return false;
+	int n = page->nr_vars / width;
+	for (int i = 0; i < n; i++) {
+		if (dg_page_entry_matches(page, i, obj, fun))
+			return true;
+	}
+	return false;
+}
+
+/* Native Windows Sys42/Sys43 VM (rsave < v14) leaves an extra iteration cursor
+ * integer on the VM stack above dg_page for active DG_CALL frames:
+ *   [..., arg0..argN-1, dg_page, cursor, return_values...]
+ * whereas xsystem4 stores [..., arg0..argN-1, dg_page, return_values...].
+ * Resolve this lazily at DG_CALL return time (after the callee has popped all
+ * of its own expression temporaries and returned), so load-time temporaries
+ * on xsystem4 saves can never be mistaken for a native cursor.
+ */
+static void vm_delegate_prepare_native_resumed_call(int dg_no)
+{
+	if (dg_callbegin_pending || resumed_dg_stack_ptr <= 0)
+		return;
+	while (resumed_dg_stack_ptr > 0
+			&& resumed_dg_stack[resumed_dg_stack_ptr - 1].call_depth > call_stack_ptr) {
+		resumed_dg_stack_ptr--;
+	}
+	if (resumed_dg_stack_ptr <= 0)
+		return;
+	struct resumed_dg_frame *top = &resumed_dg_stack[resumed_dg_stack_ptr - 1];
+	if (top->call_depth != call_stack_ptr || top->dg_ip != instr_ptr)
+		return;
+
+	struct resumed_dg_frame rf = *top;
+	resumed_dg_stack_ptr--;
+
+	if (dg_no < 0 || dg_no >= ain->nr_delegates)
+		return;
+	const struct ain_function_type *dg_type = &ain->delegates[dg_no];
+	int ret_vals = delegate_return_width(dg_type);
+	int nargs = dg_type->nr_arguments > 0 ? dg_type->nr_arguments : 0;
+	if (stack_ptr < ret_vals + 2 + nargs)
+		return;
+
+	int cursor_sp = stack_ptr - 1 - ret_vals;
+	int s0 = stack[cursor_sp].i;
+	int s1 = stack[cursor_sp - 1].i;
+
+	bool s0_is_dg = delegate_slot_valid(s0) && heap[s0].page && heap[s0].page->type == DELEGATE_PAGE;
+	bool s1_is_dg = delegate_slot_valid(s1) && heap[s1].page && heap[s1].page->type == DELEGATE_PAGE;
+	if (!s1_is_dg)
+		return;
+
+	struct page *p1 = heap[s1].page;
+	int numof = p1->nr_vars / delegate_stride();
+	bool s1_matches_native = (s0 >= 1 && s0 <= numof
+		&& dg_page_entry_matches(p1, s0 - 1, rf.callee_obj, rf.callee_fno));
+	bool s0_matches_xsys4 = (s0_is_dg
+		&& dg_page_contains_target(heap[s0].page, rf.callee_obj, rf.callee_fno));
+
+	bool is_native = (s1_matches_native && !s0_matches_xsys4) || (!s0_is_dg && s0 > 0);
+	if (!is_native)
+		return;
+
+	if (ret_vals > 0) {
+		memmove(&stack[cursor_sp], &stack[cursor_sp + 1],
+			(size_t)ret_vals * sizeof(*stack));
+	}
+	stack_ptr--;
+
+	int32_t dg_sp = stack_ptr - 1 - ret_vals;
+	dg_call_stack_push(s1, s0, numof, call_stack_ptr, dg_sp);
+	p1->delegate.cursor = s0;
+	p1->delegate.end = numof;
+}
+
+static void dg_call_sync_page(int dg_slot, struct page *page)
+{
+	if (!page)
+		return;
+	for (int i = dg_call_stack_ptr - 1; i >= 0; i--) {
+		if (dg_call_stack[i].dg_slot == dg_slot) {
+			page->delegate.cursor = dg_call_stack[i].cursor;
+			page->delegate.end = dg_call_stack[i].end;
+			return;
+		}
+	}
+	page->delegate.cursor = 0;
+	page->delegate.end = 0;
+}
+
 static void delegate_call(int dg_no, int return_address)
 {
 	if (dg_no < 0 || dg_no >= ain->nr_delegates)
@@ -785,14 +1030,42 @@ static void delegate_call(int dg_no, int return_address)
 	bool first_call = dg_callbegin_pending;
 	dg_callbegin_pending = false;
 
+	while (dg_call_stack_ptr > 0 && dg_call_stack[dg_call_stack_ptr - 1].call_depth > call_stack_ptr)
+		dg_call_stack_ptr--;
+
 	// stack: [arg0, ..., dg_page] on first call, or [arg0, ..., dg_page, return_value] after RETURN
 	struct ain_function_type *dg_type = &ain->delegates[dg_no];
 	int return_values = delegate_return_width(dg_type);
+	int32_t dg_sp = stack_ptr - 1 - (first_call ? 0 : return_values);
 	int dg_page = stack_peek(first_call ? 0 : return_values).i;
-	struct page *page = page_index_valid(dg_page) ? heap_get_delegate_page(dg_page) : NULL;
-	int dg_index = page ? page->delegate.cursor : 0;
+	struct page *page = delegate_slot_valid(dg_page) ? heap_get_delegate_page(dg_page) : NULL;
+
+	struct dg_call_frame *frame = NULL;
+	int dg_index = 0;
+	int dg_end = 0;
+	if (first_call) {
+		dg_index = 0;
+		dg_end = page ? delegate_numof(page) : 0;
+	} else if (dg_call_stack_ptr > 0
+			&& dg_call_stack[dg_call_stack_ptr - 1].dg_slot == dg_page
+			&& dg_call_stack[dg_call_stack_ptr - 1].call_depth == call_stack_ptr
+			&& dg_call_stack[dg_call_stack_ptr - 1].dg_sp == dg_sp) {
+		frame = &dg_call_stack[dg_call_stack_ptr - 1];
+		dg_index = frame->cursor;
+		dg_end = frame->end;
+	} else if (page) {
+		dg_index = page->delegate.cursor;
+		dg_end = page->delegate.end;
+	}
+
 	int obj, fun, environment;
-	if (page && dg_index < page->delegate.end && delegate_get(page, dg_index, &obj, &fun, &environment)) {
+	bool have_callee = false;
+	if (page && dg_index < dg_end) {
+		have_callee = delegate_get(page, dg_index, &obj, &fun, &environment);
+		if (have_callee && frame && dg_index >= frame->end)
+			have_callee = false;
+	}
+	if (have_callee) {
 		if (!first_call) {
 			union vm_value previous[4] = {0};
 			for (int i = return_values - 1; i >= 0; i--) previous[i] = stack_pop();
@@ -801,7 +1074,17 @@ static void delegate_call(int dg_no, int return_address)
 			if (return_values)
 				elem_value_fini(previous, &dg_type->return_type, false);
 		}
-		page->delegate.cursor = dg_index + 1;
+		if (frame) {
+			frame->cursor = dg_index + 1;
+			page->delegate.cursor = frame->cursor;
+			page->delegate.end = frame->end;
+		} else if (first_call) {
+			dg_call_stack_push(dg_page, dg_index + 1, dg_end, call_stack_ptr, dg_sp);
+			page->delegate.cursor = dg_index + 1;
+			page->delegate.end = dg_end;
+		} else {
+			page->delegate.cursor = dg_index + 1;
+		}
 
 		int slot = _function_call(fun, instr_ptr + instruction_width(DG_CALL), environment);
 
@@ -820,6 +1103,10 @@ static void delegate_call(int dg_no, int return_address)
 		set_struct_page(obj);
 		heap[slot].page->local.struct_ptr = obj;
 	} else {
+		if (frame) {
+			dg_call_stack_ptr--;
+			dg_call_sync_page(dg_page, page);
+		}
 		// call finished: clean up stack and jump to return address
 		union vm_value r[4] = {0};
 		if (first_call) {
@@ -827,6 +1114,8 @@ static void delegate_call(int dg_no, int return_address)
 				r[0] = vm_int(-1);
 				if (return_values == 3) r[1] = vm_int(0);
 				r[return_values - 1] = vm_int(1);
+			} else if (dg_type->return_type.data == AIN_STRING) {
+				r[0] = vm_int(heap_alloc_string(string_ref(&EMPTY_STRING)));
 			} else {
 				for (int i = 0; i < return_values; i++) {
 					bool is_null = !i && ain_type_is_null_handle(dg_type->return_type.data);
@@ -869,23 +1158,58 @@ static void delegate_call(int dg_no, int return_address)
 	}
 }
 
+static void vm_discard_return_value(int fno, int32_t saved_sp)
+{
+	if (!ain || fno < 0 || fno >= ain->nr_functions)
+		return;
+	const struct ain_type *ret_type = &ain->functions[fno].return_type;
+	int ret_w = ain_return_type_width(ret_type);
+	if (ret_w > 0 && stack_ptr >= saved_sp + ret_w) {
+		union vm_value ret[4] = {0};
+		for (int i = ret_w - 1; i >= 0; i--) {
+			union vm_value v = stack_pop();
+			if (i < 4)
+				ret[i] = v;
+		}
+		elem_value_fini(ret, ret_type, true);
+	}
+	if (stack_ptr != saved_sp) {
+		WARNING("vm_call_method_1(%s): unexpected stack delta %d (expected 0)",
+			ain->functions[fno].name ? display_sjis0(ain->functions[fno].name) : "",
+			stack_ptr - saved_sp);
+		stack_ptr = saved_sp;
+	}
+}
+
 void vm_call(int fno, int struct_page)
 {
 	size_t saved_ip = instr_ptr;
+	bool saved_dg_callbegin = dg_callbegin_pending;
+	dg_callbegin_pending = false;
 	function_call(fno, VM_RETURN);
 	set_struct_page(struct_page);
 	local_page()->local.struct_ptr = struct_page;
 	vm_execute();
+	dg_callbegin_pending = saved_dg_callbegin;
 	instr_ptr = saved_ip;
 }
 
 void vm_call_method_1(int fno, int struct_page, int value)
 {
+	if (!ain || fno < 0 || fno >= ain->nr_functions)
+		VM_ERROR("Invalid function index: %d", fno);
 	size_t saved_ip = instr_ptr;
+	int32_t saved_sp = stack_ptr;
+	bool saved_dg_callbegin = dg_callbegin_pending;
+	dg_callbegin_pending = false;
+	if (stack_ptr >= 0)
+		vm_stack_ensure((size_t)stack_ptr + 2);
 	stack_push(struct_page);
 	stack_push(value);
 	method_call(fno, VM_RETURN);
 	vm_execute();
+	vm_discard_return_value(fno, saved_sp);
+	dg_callbegin_pending = saved_dg_callbegin;
 	instr_ptr = saved_ip;
 }
 
@@ -959,8 +1283,18 @@ void vm_system_call(int code)
 	}
 	case SYS_MSGBOX: {
 		struct string *str = stack_peek_string(0);
-		char *utf = mai_sjis2utf(str->text, str->size);
+		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
+#ifdef ALICEHUB_MACOS
+		if (alicehub_macos_is_headless()) {
+			WARNING("HEADLESS: suppressed SYS_MSGBOX: %s", utf);
+		} else {
+			SDL_ShowSimpleMessageBox(0, "xsystem4", utf, NULL);
+			key_clear_flag(false);
+		}
+#else
 		SDL_ShowSimpleMessageBox(0, "xsystem4", utf, NULL);
+		key_clear_flag(false);
+#endif
 		free(utf);
 		// XXX: caller S_POPs
 		break;
@@ -968,8 +1302,28 @@ void vm_system_call(int code)
 	case SYS_MSGBOX_OK_CANCEL: {
 		int result = 0;
 		struct string *str = stack_peek_string(0);
-		char *utf = mai_sjis2utf(str->text, str->size);
+		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
 
+#ifdef ALICEHUB_MACOS
+		if (alicehub_macos_is_headless()) {
+			WARNING("HEADLESS: suppressed SYS_MSGBOX_OK_CANCEL: %s", utf);
+			result = 1;
+		} else {
+			const SDL_MessageBoxData mbox = {
+				SDL_MESSAGEBOX_INFORMATION,
+				NULL,
+				"xsystem4",
+				utf,
+				SDL_arraysize(ok_cancel_buttons),
+				ok_cancel_buttons,
+				NULL
+			};
+			if (SDL_ShowMessageBox(&mbox, &result)) {
+				WARNING("Error displaying message box");
+			}
+			key_clear_flag(false);
+		}
+#else
 		const SDL_MessageBoxData mbox = {
 			SDL_MESSAGEBOX_INFORMATION,
 			NULL,
@@ -982,6 +1336,8 @@ void vm_system_call(int code)
 		if (SDL_ShowMessageBox(&mbox, &result)) {
 			WARNING("Error displaying message box");
 		}
+		key_clear_flag(false);
+#endif
 		free(utf);
 		heap_unref(stack_pop().i);
 		stack_push(result);
@@ -1029,6 +1385,22 @@ void vm_system_call(int code)
 	case SYS_OPEN_WEB: {
 #if !SDL_VERSION_ATLEAST(2, 0, 14)
 		WARNING("SDL_OpenURL not available");
+#elif defined(ALICEHUB_MACOS)
+		struct string *url = stack_peek_string(0);
+		if (alicehub_macos_is_headless()) {
+			WARNING("HEADLESS: suppressed SYS_OPEN_WEB(%s)", display_sjis0(url->text));
+		} else if (url && url->text[0] && !strstr(url->text, "://") && strncasecmp(url->text, "mailto:", 7) != 0) {
+			char *p = gamedir_path_icase(url->text);
+			if (!p)
+				p = gamedir_path(url->text);
+			alicehub_macos_open_manual(p);
+			free(p);
+			key_clear_flag(false);
+		} else if (url && SDL_OpenURL(url->text) < 0) {
+			WARNING("SDL_OpenURL failed: %s", SDL_GetError());
+		} else {
+			key_clear_flag(false);
+		}
 #else
 		struct string *url = stack_peek_string(0);
 		if (SDL_OpenURL(url->text) < 0) {
@@ -1059,8 +1431,28 @@ void vm_system_call(int code)
 	case SYS_ERROR: {// system.Error(string szText)
 		int result = 0;
 		struct string *str = stack_peek_string(0);
-		char *utf = mai_sjis2utf(str->text, str->size);
+		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
 		sys_warning("*GAME ERROR*: %s\n", utf);
+#ifdef ALICEHUB_MACOS
+		if (alicehub_macos_is_headless()) {
+			WARNING("HEADLESS: suppressed SYS_ERROR dialog: %s", utf);
+			result = 0;
+		} else {
+			const SDL_MessageBoxData mbox = {
+				SDL_MESSAGEBOX_ERROR,
+				NULL,
+				"Game Error - xsystem4",
+				utf,
+				SDL_arraysize(stop_continue_buttons),
+				stop_continue_buttons,
+				NULL
+			};
+			if (SDL_ShowMessageBox(&mbox, &result)) {
+				WARNING("Error displaying message box");
+			}
+			key_clear_flag(false);
+		}
+#else
 		const SDL_MessageBoxData mbox = {
 			SDL_MESSAGEBOX_ERROR,
 			NULL,
@@ -1073,6 +1465,8 @@ void vm_system_call(int code)
 		if (SDL_ShowMessageBox(&mbox, &result)) {
 			WARNING("Error displaying message box");
 		}
+		key_clear_flag(false);
+#endif
 		free(utf);
 		if (result == 1) {
 			// stop execution
@@ -1083,10 +1477,8 @@ void vm_system_call(int code)
 	}
 	case SYS_EXISTS_SAVE_FILE: {
 		int slot = stack_pop().i;
-		char *path = savedir_path(heap_get_string(slot)->text);
-		stack_push(file_exists(path));
+		stack_push(savedir_file_exists(heap_get_string(slot)->text));
 		heap_unref(slot);
-		free(path);
 		break;
 	}
 	case SYS_IS_DEBUG_MODE: {// system.IsDebugMode(void)
@@ -1183,7 +1575,12 @@ void vm_system_call(int code)
 		int dst = stack_pop().i;
 		char *u_src = savedir_path(heap_get_string(src)->text);
 		char *u_dst = savedir_path(heap_get_string(dst)->text);
-		stack_push(file_copy(u_src, u_dst));
+		char *u_dst_copy = xstrdup(u_dst);
+		char *dir = path_dirname(u_dst_copy);
+		if (dir && dir[0])
+			mkdir_p(dir);
+		free(u_dst_copy);
+		stack_push(savedata_copy_file_atomic(u_src, u_dst));
 		free(u_src);
 		free(u_dst);
 		heap_unref(src);
@@ -2121,11 +2518,19 @@ static enum opcode execute_instruction(enum opcode opcode)
 		}
 		int a = stack_peek(1).i;
 		int b = stack_peek(0).i;
-		string_append(&heap[a].s, heap[b].s);
-		heap_unref(b);
+		struct string *bstr = string_index_valid(b) ? heap[b].s : &EMPTY_STRING;
+		struct string *res;
+		if (string_index_valid(a)) {
+			string_append(&heap[a].s, bstr);
+			res = string_ref(heap[a].s);
+		} else {
+			res = string_dup(bstr);
+		}
+		if (string_index_valid(b))
+			heap_unref(b);
 		stack_pop();
 		stack_pop();
-		stack_push_string(string_ref(heap[a].s));
+		stack_push_string(res);
 		break;
 	}
 	case S_ADD: {
@@ -2220,13 +2625,15 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case S_PUSHBACK2: {
 		int c = stack_pop().i;
 		int str = stack_pop().i;
-		string_push_back(&heap[str].s, c);
+		if (string_index_valid(str))
+			string_push_back(&heap[str].s, c);
 		break;
 	}
 	//case S_POPBACK: // ???
 	case S_POPBACK2: {
 		int str = stack_pop().i;
-		string_pop_back(&heap[str].s);
+		if (string_index_valid(str))
+			string_pop_back(&heap[str].s);
 		break;
 	}
 	//case S_ERASE: // ???
@@ -2234,7 +2641,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 		stack_pop(); // ???
 		int i = stack_pop().i; // index
 		int str = stack_pop().i;
-		string_erase(&heap[str].s, i);
+		if (string_index_valid(str))
+			string_erase(&heap[str].s, i);
 		break;
 	}
 	case S_MOD: {
@@ -2242,8 +2650,9 @@ static enum opcode execute_instruction(enum opcode opcode)
 		union vm_value val = stack_pop();
 		int fmt = stack_pop().i;
 		int dst = heap_alloc_slot(VM_STRING);
-		heap[dst].s = string_format(heap[fmt].s, val, type);
-		heap_unref(fmt);
+		heap[dst].s = string_format(string_index_valid(fmt) ? heap[fmt].s : &EMPTY_STRING, val, type);
+		if (string_index_valid(fmt))
+			heap_unref(fmt);
 		stack_push(dst);
 		break;
 	}
@@ -2258,8 +2667,9 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	case STOI: {
 		int str = stack_pop().i;
-		stack_push(string_to_integer(heap[str].s));
-		heap_unref(str);
+		stack_push(string_to_integer(string_index_valid(str) ? heap[str].s : &EMPTY_STRING));
+		if (string_index_valid(str))
+			heap_unref(str);
 		break;
 	}
 	case FT_ASSIGNS: {
@@ -2287,7 +2697,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 		int c = stack_pop().i;
 		int i = stack_pop().i;
 		int str = stack_pop().i;
-		string_set_char(&heap[str].s, i, c);
+		if (string_index_valid(str))
+			string_set_char(&heap[str].s, i, c);
 		stack_push(c);
 		break;
 	}
@@ -2344,35 +2755,64 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case A_ALLOC: {
 		int struct_type;
 		int rank = stack_pop().i;
+		if (unlikely(rank < 0))
+			VM_ERROR("A_ALLOC: invalid rank %d", rank);
 		int varno = stack_peek(rank).i;
 		int pageno = stack_peek(rank+1).i;
+		if (unlikely(!page_index_valid(pageno) || !heap[pageno].page
+				|| varno < 0 || varno >= heap[pageno].page->nr_vars))
+			VM_ERROR("A_ALLOC: invalid parent page %d var %d", pageno, varno);
 		int array = heap[pageno].page->values[varno].i;
+		if (unlikely(!page_index_valid(array)))
+			VM_ERROR("A_ALLOC: invalid array page index %d", array);
 		enum ain_data_type data_type = variable_type(heap[pageno].page, varno, &struct_type, NULL);
-		if (heap[array].page) {
-			delete_page_vars(heap[array].page);
-			free_page(heap[array].page);
-		}
-		heap_set_page(array, alloc_array(rank, stack_peek_ptr(rank-1), data_type, struct_type, true));
+		union vm_value dims_stack[16];
+		union vm_value *dims = rank > 16 ? xmalloc(sizeof(union vm_value) * rank) : dims_stack;
+		if (rank > 0)
+			memcpy(dims, stack_peek_ptr(rank - 1), sizeof(union vm_value) * rank);
 		stack_ptr -= rank + 2;
+		if (heap[array].page) {
+			struct page *old = heap[array].page;
+			heap_set_page(array, NULL);
+			delete_page_vars(old);
+			free_page(old);
+		}
+		heap_set_page(array, alloc_array(rank, dims, data_type, struct_type, true));
+		if (dims != dims_stack)
+			free(dims);
 		break;
 	}
 	case A_REALLOC: {
 		int struct_type;
 		int rank = stack_pop().i; // rank
+		if (unlikely(rank < 0))
+			VM_ERROR("A_REALLOC: invalid rank %d", rank);
 		int varno = stack_peek(rank).i;
 		int pageno = stack_peek(rank+1).i;
+		if (unlikely(!page_index_valid(pageno) || !heap[pageno].page
+				|| varno < 0 || varno >= heap[pageno].page->nr_vars))
+			VM_ERROR("A_REALLOC: invalid parent page %d var %d", pageno, varno);
 		int array = heap[pageno].page->values[varno].i;
+		if (unlikely(!page_index_valid(array)))
+			VM_ERROR("A_REALLOC: invalid array page index %d", array);
 		enum ain_data_type data_type = variable_type(heap[pageno].page, varno, &struct_type, NULL);
-		heap_set_page(array, realloc_array(heap[array].page, rank, stack_peek_ptr(rank-1), data_type, struct_type, true));
+		union vm_value dims_stack[16];
+		union vm_value *dims = rank > 16 ? xmalloc(sizeof(union vm_value) * rank) : dims_stack;
+		if (rank > 0)
+			memcpy(dims, stack_peek_ptr(rank - 1), sizeof(union vm_value) * rank);
 		stack_ptr -= rank + 2;
+		realloc_array_in_slot(array, rank, dims, data_type, struct_type, true);
+		if (dims != dims_stack)
+			free(dims);
 		break;
 	}
 	case A_FREE: {
 		int array = stack_pop_var()->i;
-		if (heap[array].page) {
-			delete_page_vars(heap[array].page);
-			free_page(heap[array].page);
+		if (page_index_valid(array) && heap[array].page) {
+			struct page *p = heap[array].page;
 			heap_set_page(array, NULL);
+			delete_page_vars(p);
+			free_page(p);
 		}
 		break;
 	}
@@ -2420,7 +2860,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case A_NUMOF: {
 		int rank = stack_pop().i; // rank
 		int array = stack_pop_var()->i;
-		stack_push(array_numof(heap[array].page, rank));
+		stack_push(page_index_valid(array) ? array_numof(heap[array].page, rank) : 0);
 		break;
 	}
 	case A_COPY: {
@@ -2429,7 +2869,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 		int src = stack_pop().i;
 		int dst_i = stack_pop().i;
 		int dst = stack_pop_var()->i;
-		array_copy(heap[dst].page, dst_i, heap[src].page, src_i, n);
+		array_copy(page_index_valid(dst) ? heap[dst].page : NULL, dst_i,
+				page_index_valid(src) ? heap[src].page : NULL, src_i, n);
 		stack_push(n);
 		break;
 	}
@@ -2438,7 +2879,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 		int n = stack_pop().i;
 		int i = stack_pop().i;
 		int array = stack_pop_var()->i;
-		stack_push(array_fill(heap[array].page, i, n, val));
+		stack_push(page_index_valid(array) ? array_fill(heap[array].page, i, n, val) : 0);
 		break;
 	}
 	case A_PUSHBACK: {
@@ -2446,14 +2887,20 @@ static enum opcode execute_instruction(enum opcode opcode)
 		union vm_value val = stack_pop();
 		int varno = stack_pop().i;
 		int pageno = stack_pop().i;
+		if (unlikely(!page_index_valid(pageno) || !heap[pageno].page
+				|| varno < 0 || varno >= heap[pageno].page->nr_vars))
+			VM_ERROR("A_PUSHBACK: invalid parent page %d var %d", pageno, varno);
 		int array = heap[pageno].page->values[varno].i;
+		if (unlikely(!page_index_valid(array)))
+			VM_ERROR("A_PUSHBACK: invalid array page index %d", array);
 		enum ain_data_type data_type = variable_type(heap[pageno].page, varno, &struct_type, NULL);
 		heap_set_page(array, array_pushback(heap[array].page, val, data_type, struct_type));
 		break;
 	}
 	case A_POPBACK: {
 		int array = stack_pop_var()->i;
-		heap_set_page(array, array_popback(heap[array].page));
+		if (page_index_valid(array))
+			array_popback_in_slot(array);
 		break;
 	}
 	case A_EMPTY: {
@@ -2465,7 +2912,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 		int i = stack_pop().i;
 		int array = stack_pop_var()->i;
 		bool success = false;
-		heap_set_page(array, array_erase(heap[array].page, i, &success));
+		if (page_index_valid(array))
+			array_erase_in_slot(array, i, &success);
 		stack_push(success);
 		break;
 	}
@@ -2475,7 +2923,12 @@ static enum opcode execute_instruction(enum opcode opcode)
 		int i = stack_pop().i;
 		int varno = stack_pop().i;
 		int pageno = stack_pop().i;
+		if (unlikely(!page_index_valid(pageno) || !heap[pageno].page
+				|| varno < 0 || varno >= heap[pageno].page->nr_vars))
+			VM_ERROR("A_INSERT: invalid parent page %d var %d", pageno, varno);
 		int array = heap[pageno].page->values[varno].i;
+		if (unlikely(!page_index_valid(array)))
+			VM_ERROR("A_INSERT: invalid array page index %d", array);
 		enum ain_data_type data_type = variable_type(heap[pageno].page, varno, &struct_type, NULL);
 		heap_set_page(array, array_insert(heap[array].page, i, val, data_type, struct_type));
 		break;
@@ -2485,7 +2938,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 		int obj = (ain->version > 8 || (ain->version == 8 && !game_tsumamigui3_jun && !game_tsumamigui3_ntr))
 			? stack_pop().i : -1;
 		int array = stack_pop_var()->i;
-		array_sort(heap[array].page, fno, obj);
+		if (page_index_valid(array))
+			array_sort(heap[array].page, fno, obj);
 		break;
 	}
 	case A_FIND: {
@@ -2528,7 +2982,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 	}
 	case A_REVERSE: {
 		int array = stack_pop_var()->i;
-		array_reverse(heap[array].page);
+		if (page_index_valid(array))
+			array_reverse(heap[array].page);
 		break;
 	}
 	//
@@ -2914,13 +3369,17 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case A_SORT_MEM: {
 		int mno = stack_pop().i;
 		int array = stack_pop_var()->i;
-		array_sort_mem(heap[array].page, mno);
+		if (page_index_valid(array))
+			array_sort_mem(heap[array].page, mno);
 		break;
 	}
 	case DG_SET: {
 		int fun = stack_pop().i;
 		int obj = stack_pop().i;
 		int dg_i = stack_pop().i;
+		if (!delegate_slot_valid(dg_i))
+			break;
+		(void)heap_get_delegate_page(dg_i);
 		delete_page(dg_i);
 		heap_set_page(dg_i, delegate_new_from_method(obj, fun));
 		break;
@@ -2929,42 +3388,55 @@ static enum opcode execute_instruction(enum opcode opcode)
 		int fun = stack_pop().i;
 		int obj = stack_pop().i;
 		int dg_i = stack_pop().i;
+		if (!delegate_slot_valid(dg_i))
+			break;
 		struct page *dg = heap_get_delegate_page(dg_i);
 		heap_set_page(dg_i, delegate_append(dg, obj, fun));
 		break;
 	}
 	case DG_CALL: { // DG_TYPE, ADDR
+		vm_delegate_prepare_native_resumed_call(get_argument(0));
 		delegate_call(get_argument(0), get_argument(1));
 		break;
 	}
 	case DG_NUMOF: {
 		int dg = stack_pop().i;
-		stack_push(delegate_numof(heap_get_delegate_page(dg)));
+		stack_push(delegate_slot_valid(dg) ? delegate_numof(heap_get_delegate_page(dg)) : 0);
 		break;
 	}
 	case DG_EXIST: {
 		int fun = stack_pop().i;
 		int obj = stack_pop().i;
 		int dg_i = stack_pop().i;
-		stack_push(delegate_contains(heap_get_delegate_page(dg_i), obj, fun));
+		bool exists = delegate_slot_valid(dg_i)
+			&& delegate_contains(heap_get_delegate_page(dg_i), obj, fun);
+		stack_push(exists);
 		break;
 	}
 	case DG_ERASE: {
 		int fun = stack_pop().i;
 		int obj = stack_pop().i;
 		int dg_i = stack_pop().i;
+		if (!delegate_slot_valid(dg_i))
+			break;
 		delegate_erase(heap_get_delegate_page(dg_i), obj, fun);
 		break;
 	}
 	case DG_CLEAR: {
 		int slot = stack_pop().i;
-		if (slot <= 0 || !page_index_valid(slot))
+		if (!delegate_slot_valid(slot))
 			break;
 		heap_set_page(slot, delegate_clear(heap_get_delegate_page(slot)));
 		break;
 	}
 	case DG_COPY: {
-		stack_push(vm_copy_page(stack_pop().i));
+		int src = stack_pop().i;
+		if (!delegate_slot_valid(src)) {
+			stack_push(heap_alloc_page(alloc_page(DELEGATE_PAGE, 0, 0)));
+			break;
+		}
+		(void)heap_get_delegate_page(src);
+		stack_push(vm_copy_page(src));
 		break;
 	}
 	case DG_ASSIGN: {
@@ -2972,12 +3444,13 @@ static enum opcode execute_instruction(enum opcode opcode)
 		if (ain->version >= 14) {
 			int32_t varno = stack_pop().i;
 			int32_t pageno = stack_pop().i;
-			struct page *set = page_index_valid(set_i) ? heap_get_delegate_page(set_i) : NULL;
+			struct page *set = delegate_slot_valid(set_i) ? heap_get_delegate_page(set_i) : NULL;
 			if (page_index_valid(pageno) && heap[pageno].page
 					&& varno >= 0 && varno < heap[pageno].page->nr_vars) {
 				int dst_i = heap[pageno].page->values[varno].i;
 				struct page *new_dg = set ? copy_page(set) : alloc_page(DELEGATE_PAGE, 0, 0);
-				if (page_index_valid(dst_i)) {
+				if (delegate_slot_valid(dst_i)) {
+					(void)heap_get_delegate_page(dst_i);
 					delete_page(dst_i);
 					heap_set_page(dst_i, new_dg);
 				} else {
@@ -2990,10 +3463,13 @@ static enum opcode execute_instruction(enum opcode opcode)
 			break;
 		}
 		int dst_i = stack_pop().i;
-		struct page *set = heap_get_delegate_page(set_i);
-		struct page *new_dg = copy_page(set);
-		delete_page(dst_i);
-		heap_set_page(dst_i, new_dg);
+		if (delegate_slot_valid(dst_i)) {
+			struct page *set = delegate_slot_valid(set_i) ? heap_get_delegate_page(set_i) : NULL;
+			struct page *new_dg = copy_page(set);
+			(void)heap_get_delegate_page(dst_i);
+			delete_page(dst_i);
+			heap_set_page(dst_i, new_dg);
+		}
 		stack_push(set_i);
 		break;
 	}
@@ -3002,11 +3478,11 @@ static enum opcode execute_instruction(enum opcode opcode)
 		if (ain->version >= 14) {
 			int32_t varno = stack_pop().i;
 			int32_t pageno = stack_pop().i;
-			struct page *add = page_index_valid(add_i) ? heap_get_delegate_page(add_i) : NULL;
+			struct page *add = delegate_slot_valid(add_i) ? heap_get_delegate_page(add_i) : NULL;
 			if (page_index_valid(pageno) && heap[pageno].page
 					&& varno >= 0 && varno < heap[pageno].page->nr_vars) {
 				int dst_i = heap[pageno].page->values[varno].i;
-				if (page_index_valid(dst_i)) {
+				if (delegate_slot_valid(dst_i)) {
 					struct page *dst = heap_get_delegate_page(dst_i);
 					heap_set_page(dst_i, delegate_plusa(dst, add));
 				} else {
@@ -3020,9 +3496,11 @@ static enum opcode execute_instruction(enum opcode opcode)
 			break;
 		}
 		int dst_i = stack_pop().i;
-		struct page *add = heap_get_delegate_page(add_i);
-		struct page *dst = heap_get_delegate_page(dst_i);
-		heap_set_page(dst_i, delegate_plusa(dst, add));
+		if (delegate_slot_valid(dst_i)) {
+			struct page *add = delegate_slot_valid(add_i) ? heap_get_delegate_page(add_i) : NULL;
+			struct page *dst = heap_get_delegate_page(dst_i);
+			heap_set_page(dst_i, delegate_plusa(dst, add));
+		}
 		stack_push(add_i);
 		break;
 	}
@@ -3031,11 +3509,11 @@ static enum opcode execute_instruction(enum opcode opcode)
 		if (ain->version >= 14) {
 			int32_t varno = stack_pop().i;
 			int32_t pageno = stack_pop().i;
-			struct page *minus = page_index_valid(minus_i) ? heap_get_delegate_page(minus_i) : NULL;
+			struct page *minus = delegate_slot_valid(minus_i) ? heap_get_delegate_page(minus_i) : NULL;
 			if (page_index_valid(pageno) && heap[pageno].page
 					&& varno >= 0 && varno < heap[pageno].page->nr_vars) {
 				int dst_i = heap[pageno].page->values[varno].i;
-				if (page_index_valid(dst_i)) {
+				if (delegate_slot_valid(dst_i)) {
 					struct page *dst = heap_get_delegate_page(dst_i);
 					heap_set_page(dst_i, delegate_minusa(dst, minus));
 				}
@@ -3046,14 +3524,18 @@ static enum opcode execute_instruction(enum opcode opcode)
 			break;
 		}
 		int dst_i = stack_pop().i;
-		struct page *minus = heap_get_delegate_page(minus_i);
-		struct page *dst = heap_get_delegate_page(dst_i);
-		heap_set_page(dst_i, delegate_minusa(dst, minus));
+		if (delegate_slot_valid(dst_i)) {
+			struct page *minus = delegate_slot_valid(minus_i) ? heap_get_delegate_page(minus_i) : NULL;
+			struct page *dst = heap_get_delegate_page(dst_i);
+			heap_set_page(dst_i, delegate_minusa(dst, minus));
+		}
 		stack_push(minus_i);
 		break;
 	}
 	case DG_POP: {
-		heap_unref(stack_pop().i);
+		int slot = stack_pop().i;
+		if (slot > 0)
+			heap_unref(slot);
 		break;
 	}
 	case DG_NEW_FROM_METHOD: {
@@ -3076,11 +3558,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 			stack[pos-1] = stack[pos];
 		}
 		stack[stack_ptr-1].i = dg_page;
-		struct page *page = page_index_valid(dg_page) ? heap_get_delegate_page(dg_page) : NULL;
-		if (page) {
-			page->delegate.cursor = 0;
-			page->delegate.end = delegate_numof(page);
-		}
+		if (delegate_slot_valid(dg_page))
+			(void)heap_get_delegate_page(dg_page);
 		dg_callbegin_pending = true;
 		break;
 	}
@@ -3363,12 +3842,36 @@ static enum opcode execute_instruction(enum opcode opcode)
 	return opcode;
 }
 
+static atomic_bool vm_pending_reset = false;
+static bool vm_reset_armed = false;
+static int vm_execute_depth = 0;
+
+void vm_request_reset(void)
+{
+	atomic_store_explicit(&vm_pending_reset, true, memory_order_release);
+}
+
+bool vm_reset_requested(void)
+{
+	return atomic_load_explicit(&vm_pending_reset, memory_order_acquire);
+}
+
 static void vm_execute(void)
 {
+	vm_execute_depth++;
 	for (;;) {
 		uint16_t opcode;
-		if (instr_ptr == VM_RETURN)
+		if (unlikely(vm_reset_armed && vm_execute_depth == 1 &&
+			     atomic_load_explicit(&vm_pending_reset, memory_order_relaxed))) {
+			if (atomic_load_explicit(&vm_pending_reset, memory_order_acquire)) {
+				atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
+				vm_reset();
+			}
+		}
+		if (instr_ptr == VM_RETURN) {
+			vm_execute_depth--;
 			return;
+		}
 		if (unlikely(instr_ptr + 2 > ain->code_size)) {
 			VM_ERROR("Illegal instruction pointer: 0x%08lX", instr_ptr);
 		}
@@ -3401,6 +3904,8 @@ static void call_global_destructors(void)
 
 static void vm_free(void)
 {
+	vm_reset_armed = false;
+	atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
 	if (game_dungeons_and_dolls) {
 		// Dungeons & Dolls saves the game state in destructors of global variables
 		call_global_destructors();
@@ -3419,6 +3924,8 @@ static void vm_free(void)
 		exit_unref(0);
 
 	savedata_reset();
+	dg_callbegin_pending = false;
+	vm_delegate_reset_call_stack();
 	vm_reset_once = true;
 }
 
@@ -3436,8 +3943,22 @@ void vm_end_session(void)
 		vm_free();
 	}
 	unlink_libraries();
+	modifier_end_session();
+	v12_reset_caches();
 	ain = NULL;
+	page_end_session();
+	free(dg_call_stack);
+	dg_call_stack = NULL;
+	dg_call_stack_ptr = 0;
+	dg_call_stack_cap = 0;
+	free(resumed_dg_stack);
+	resumed_dg_stack = NULL;
+	resumed_dg_stack_ptr = 0;
+	resumed_dg_stack_cap = 0;
 	call_stack_ptr = 0;
+	vm_execute_depth = 0;
+	vm_reset_armed = false;
+	atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
 	vm_reset_once = false;
 }
 #endif
@@ -3451,8 +3972,12 @@ _Noreturn void vm_reset(void)
 int vm_execute_ain(struct ain *program)
 {
 	ain = program;
+	v12_reset_caches();
 	init_lambda_parents();
 	setjmp(reset_buf);
+	vm_reset_armed = false;
+	vm_execute_depth = 0;
+	atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
 	modifier_on_ain_init();
 
 	// initialize VM state
@@ -3463,6 +3988,7 @@ int vm_execute_ain(struct ain *program)
 	stack_ptr = 0;
 	call_stack_ptr = 0;
 	dg_callbegin_pending = false;
+	vm_delegate_reset_call_stack();
 	last_dummy_type = NULL;
 	invalid_var_warn_count = 0;
 
@@ -3579,7 +4105,9 @@ int vm_execute_ain(struct ain *program)
 		}
 	}
 
+	vm_reset_armed = true;
 	vm_call(ain->main, -1);
+	vm_reset_armed = false;
 	return stack_pop().i;
 }
 
@@ -3726,14 +4254,90 @@ _Noreturn void _vm_error(const char *fmt, ...)
 	sys_error("%s", msg);
 }
 
+static pthread_mutex_t vm_clock_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool vm_clock_initialized = false;
+static uint64_t vm_clock_last_real_ms = 0;
+static uint64_t vm_clock_virtual_100 = 0;
+static int vm_game_speed_pct = VM_GAME_SPEED_DEFAULT_PCT;
+
+static int clamp_game_speed_pct(int pct)
+{
+	if (pct < VM_GAME_SPEED_MIN_PCT)
+		return VM_GAME_SPEED_MIN_PCT;
+	if (pct > VM_GAME_SPEED_MAX_PCT)
+		return VM_GAME_SPEED_MAX_PCT;
+	return pct;
+}
+
+static void vm_clock_advance_locked(uint64_t real_now)
+{
+	if (!vm_clock_initialized) {
+		vm_clock_initialized = true;
+		vm_clock_last_real_ms = real_now;
+		vm_clock_virtual_100 = real_now * 100ULL;
+		return;
+	}
+	if (real_now > vm_clock_last_real_ms) {
+		uint64_t delta = real_now - vm_clock_last_real_ms;
+		vm_clock_virtual_100 += delta * (uint64_t)vm_game_speed_pct;
+		vm_clock_last_real_ms = real_now;
+	}
+}
+
+int vm_set_game_speed_percent(int pct)
+{
+	int clamped = clamp_game_speed_pct(pct);
+	uint64_t real_now = SDL_GetTicks64();
+	pthread_mutex_lock(&vm_clock_mutex);
+	vm_clock_advance_locked(real_now);
+	vm_game_speed_pct = clamped;
+	pthread_mutex_unlock(&vm_clock_mutex);
+	return clamped;
+}
+
+int vm_get_game_speed_percent(void)
+{
+	pthread_mutex_lock(&vm_clock_mutex);
+	int speed = vm_game_speed_pct;
+	pthread_mutex_unlock(&vm_clock_mutex);
+	return speed;
+}
+
+uint64_t vm_time64(void)
+{
+	uint64_t real_now = SDL_GetTicks64();
+	pthread_mutex_lock(&vm_clock_mutex);
+	vm_clock_advance_locked(real_now);
+	uint64_t out = vm_clock_virtual_100 / 100ULL;
+	pthread_mutex_unlock(&vm_clock_mutex);
+	return out;
+}
+
 int vm_time(void)
 {
-	return SDL_GetTicks();
+	return (int)(uint32_t)vm_time64();
+}
+
+int vm_scale_sleep_ms(int ms)
+{
+	if (ms <= 0)
+		return 0;
+	int speed = vm_get_game_speed_percent();
+	if (speed == VM_GAME_SPEED_DEFAULT_PCT)
+		return ms;
+	int64_t scaled = ((int64_t)ms * 100LL + (int64_t)(speed / 2)) / (int64_t)speed;
+	if (scaled < 1)
+		scaled = 1;
+	if (scaled > INT_MAX)
+		scaled = INT_MAX;
+	return (int)scaled;
 }
 
 void vm_sleep(int ms)
 {
-	gfx_android_delay(ms);
+	if (ms <= 0 || vm_reset_requested())
+		return;
+	gfx_android_delay((Uint32)vm_scale_sleep_ms(ms));
 }
 
 _Noreturn void vm_exit(int code)

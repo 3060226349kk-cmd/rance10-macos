@@ -37,14 +37,27 @@ struct vm_surface *vm_surface_create(int width, int height)
 
 struct vm_surface *vm_surface_get(int no)
 {
-	return id_pool_get(&pool, no);
+	struct vm_surface *sf = id_pool_get(&pool, no);
+	if (sf && no == ID_POOL_HANDLE_BASE) {
+		Texture *t = gfx_main_surface();
+		sf->texture = *t;
+#ifdef TEX_LW
+		sf->w = TEX_LW(t);
+		sf->h = TEX_LH(t);
+#else
+		sf->w = t->w;
+		sf->h = t->h;
+#endif
+	}
+	return sf;
 }
 
 void vm_surface_delete(int no)
 {
 	struct vm_surface *sf = id_pool_release(&pool, no);
 	if (sf) {
-		gfx_delete_texture(&sf->texture);
+		if (no != ID_POOL_HANDLE_BASE)
+			gfx_delete_texture(&sf->texture);
 		free(sf);
 	}
 }
@@ -63,7 +76,11 @@ static void vmSurface_New(void)
 
 	// create main surface
 	Texture *t = gfx_main_surface();
+#ifdef TEX_LW
+	struct vm_surface *sf = vm_surface_create(TEX_LW(t), TEX_LH(t));
+#else
 	struct vm_surface *sf = vm_surface_create(t->w, t->h);
+#endif
 	sf->texture = *t; // XXX: textures normally shouldn't be copied like this...
 	assert(sf->no == ID_POOL_HANDLE_BASE);
 }

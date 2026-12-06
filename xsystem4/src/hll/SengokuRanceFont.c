@@ -498,8 +498,24 @@ static void SengokuRanceFont_ModuleInit(void)
 	current_text_properties = default_text_properties;
 }
 
+void sengoku_rance_font_end_session(void)
+{
+	if (sr_tp_table) {
+		ht_foreach_value(sr_tp_table, free);
+		ht_free_int(sr_tp_table);
+		sr_tp_table = NULL;
+	}
+	current_text_properties = default_text_properties;
+}
+
+static void SengokuRanceFont_ModuleFini(void)
+{
+	sengoku_rance_font_end_session();
+}
+
 HLL_LIBRARY(SengokuRanceFont,
 	    HLL_EXPORT(_ModuleInit, SengokuRanceFont_ModuleInit),
+	    HLL_EXPORT(_ModuleFini, SengokuRanceFont_ModuleFini),
 	    //HLL_EXPORT(AlphaComposite, SengokuRanceFont_AlphaComposite),
 	    HLL_EXPORT(SetFontType, SengokuRanceFont_SetFontType),
 	    HLL_EXPORT(SetFontSize, SengokuRanceFont_SetFontSize),

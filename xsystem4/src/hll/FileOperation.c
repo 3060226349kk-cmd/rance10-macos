@@ -45,12 +45,34 @@ static bool FileOperation_ExistFile(struct string *file_name)
 	return result;
 }
 
+#ifdef ALICEHUB_MACOS
+static bool fileop_is_inside_gamedir(const char *p)
+{
+	if (!p || !config.game_dir || !config.game_dir[0])
+		return false;
+	size_t gd_len = strlen(config.game_dir);
+	while (gd_len > 1 && config.game_dir[gd_len - 1] == '/')
+		gd_len--;
+	if (strncmp(p, config.game_dir, gd_len) != 0)
+		return false;
+	return p[gd_len] == '\0' || p[gd_len] == '/';
+}
+#endif
+
 static char *fileop_resolve_path(const char *sjis_path)
 {
 	if (!sjis_path)
 		return NULL;
-	char *path = unix_path(sjis_path);
 	ustat s;
+#ifdef ALICEHUB_MACOS
+	if (config.save_dir && sjis_path[0] != '/') {
+		char *sp = savedir_path(sjis_path);
+		if (sp && stat_utf8(sp, &s) == 0)
+			return sp;
+		free(sp);
+	}
+#endif
+	char *path = unix_path(sjis_path);
 	if (path && stat_utf8(path, &s) == 0)
 		return path;
 	if (config.game_dir) {
@@ -68,7 +90,15 @@ static bool FileOperation_DeleteFile(struct string *file_name)
 {
 	if (!file_name)
 		return false;
+#ifdef ALICEHUB_MACOS
+	char *path = file_name->text[0] == '/' ? unix_path(file_name->text) : savedir_path(file_name->text);
+	if (fileop_is_inside_gamedir(path)) {
+		free(path);
+		return false;
+	}
+#else
 	char *path = fileop_resolve_path(file_name->text);
+#endif
 	bool result = path && remove_utf8(path) == 0;
 	free(path);
 	return result;
@@ -78,6 +108,25 @@ static char *fileop_resolve_write_path(const char *sjis_path)
 {
 	if (!sjis_path)
 		return NULL;
+#ifdef ALICEHUB_MACOS
+	if (config.save_dir) {
+		if (sjis_path[0] != '/')
+			return savedir_path(sjis_path);
+		char *abs_p = unix_path(sjis_path);
+		if (fileop_is_inside_gamedir(abs_p)) {
+			size_t gd_len = strlen(config.game_dir);
+			while (gd_len > 1 && config.game_dir[gd_len - 1] == '/')
+				gd_len--;
+			const char *rel = abs_p + gd_len;
+			while (*rel == '/')
+				rel++;
+			char *redir = path_join(config.save_dir, rel);
+			free(abs_p);
+			return redir;
+		}
+		return abs_p;
+	}
+#endif
 	if (!config.game_dir)
 		return unix_path(sjis_path);
 
@@ -300,7 +349,15 @@ static bool FileOperation_DeleteFolder(struct string *folder_name)
 {
 	if (!folder_name)
 		return false;
+#ifdef ALICEHUB_MACOS
+	char *path = folder_name->text[0] == '/' ? unix_path(folder_name->text) : savedir_path(folder_name->text);
+	if (fileop_is_inside_gamedir(path)) {
+		free(path);
+		return false;
+	}
+#else
 	char *path = fileop_resolve_path(folder_name->text);
+#endif
 	bool result = path && rmtree(path);
 	free(path);
 	return result;
@@ -460,7 +517,9 @@ static bool get_file_list(struct string *folder_name, struct page **out, bool fo
 	union vm_value dim = { .i = nr_names };
 	struct page *page = alloc_array(1, &dim, AIN_ARRAY_STRING, 0, false);
 	for (int i = 0; i < nr_names; i++) {
-		page->values[i].i = heap_alloc_string(names[i]);
+		int slot = page->values[i].i;
+		free_string(heap[slot].s);
+		heap[slot].s = names[i];
 	}
 	free(names);
 
@@ -569,10 +628,30 @@ static struct string *Clipboard_GetText(void)
 	return cstr_to_string(clipboard_buf ? clipboard_buf : "");
 }
 
+static bool Clipboard_GetText_ref(struct string **text)
+{
+	if (!text)
+		return false;
+	if (*text)
+		free_string(*text);
+	*text = cstr_to_string(clipboard_buf ? clipboard_buf : "");
+	return true;
+}
+
+static void *Clipboard_ResolveGetText(const struct ain_hll_function *f)
+{
+	if (f->nr_arguments == 1 && f->arguments[0].type.data == AIN_REF_STRING
+			&& (f->return_type.data == AIN_VOID || f->return_type.data == AIN_BOOL))
+		return Clipboard_GetText_ref;
+	if (f->nr_arguments == 0 && f->return_type.data == AIN_STRING)
+		return Clipboard_GetText;
+	return NULL;
+}
+
 HLL_LIBRARY(Clipboard,
 	    HLL_EXPORT(_ModuleFini, Clipboard_ModuleFini),
 	    HLL_EXPORT(SetText, Clipboard_SetText),
-	    HLL_EXPORT(GetText, Clipboard_GetText));
+	    HLL_OVERLOAD(GetText, Clipboard_ResolveGetText));
 
 static FILE *text_file_fp = NULL;
 
@@ -778,13 +857,20 @@ static bool TextFile_WriteLine(int handle, struct string *text)
 
 static bool TextFile_WriteAll(struct string *file_name, struct string *text)
 {
-	FILE *fp = open_text_writer_path(file_name);
-	if (!fp)
+	if (!file_name)
 		return false;
-	bool ok = true;
-	if (text && text->size > 0)
-		ok = fwrite(text->text, 1, text->size, fp) == (size_t)text->size;
-	fclose(fp);
+	char *path = fileop_resolve_write_path(file_name->text);
+	if (!path)
+		return false;
+	char *path_copy = xstrdup(path);
+	char *dir = path_dirname(path_copy);
+	if (dir && dir[0])
+		mkdir_p(dir);
+	free(path_copy);
+	const uint8_t *buf = (text && text->size > 0) ? (const uint8_t *)text->text : (const uint8_t *)"";
+	size_t len = (text && text->size > 0) ? (size_t)text->size : 0;
+	bool ok = file_write(path, (uint8_t *)buf, len);
+	free(path);
 	return ok;
 }
 
@@ -888,11 +974,28 @@ HLL_LIBRARY(TextFileWriter,
 	    HLL_EXPORT(Close, TextFile_Close),
 	    HLL_EXPORT(Write, TextFile_Write));
 
+static void EXWriter_Create(void) {}
+static void EXWriter_Close(void) {}
 static int EXWriter_CreateHandle(void) { return 0; }
 static void EXWriter_ReleaseHandle(possibly_unused int id) {}
 static bool EXWriter_Load(possibly_unused int id, possibly_unused struct string *file_name) { return false; }
+static bool EXWriter_Load_v8(possibly_unused struct string *file_name) { return false; }
+static void *EXWriter_ResolveLoad(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 1 ? (void *)EXWriter_Load_v8 : (void *)EXWriter_Load;
+}
 static bool EXWriter_Save(possibly_unused int id, possibly_unused struct string *file_name) { return false; }
+static bool EXWriter_Save_v8(possibly_unused struct string *file_name) { return false; }
+static void *EXWriter_ResolveSave(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 1 ? (void *)EXWriter_Save_v8 : (void *)EXWriter_Save;
+}
 static bool EXWriter_LoadFromString(possibly_unused int id, possibly_unused struct string *text) { return false; }
+static bool EXWriter_LoadFromString_v8(possibly_unused struct string *text) { return false; }
+static void *EXWriter_ResolveLoadFromString(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 1 ? (void *)EXWriter_LoadFromString_v8 : (void *)EXWriter_LoadFromString;
+}
 static bool EXWriter_SaveToString(possibly_unused int id, struct string **text)
 {
 	if (text) {
@@ -902,44 +1005,129 @@ static bool EXWriter_SaveToString(possibly_unused int id, struct string **text)
 	}
 	return false;
 }
+static bool EXWriter_SaveToString_v8(struct string **text)
+{
+	return EXWriter_SaveToString(0, text);
+}
+static void *EXWriter_ResolveSaveToString(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 1 ? (void *)EXWriter_SaveToString_v8 : (void *)EXWriter_SaveToString;
+}
 static bool EXWriter_EraseDefine(possibly_unused int id, possibly_unused struct string *name) { return false; }
+static bool EXWriter_EraseDefine_v8(possibly_unused struct string *name) { return false; }
+static void *EXWriter_ResolveEraseDefine(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 1 ? (void *)EXWriter_EraseDefine_v8 : (void *)EXWriter_EraseDefine;
+}
 static bool EXWriter_Rename(possibly_unused int id, possibly_unused struct string *old_name, possibly_unused struct string *new_name) { return false; }
+static bool EXWriter_Rename_v8(possibly_unused struct string *old_name, possibly_unused struct string *new_name) { return false; }
+static void *EXWriter_ResolveRename(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_Rename_v8 : (void *)EXWriter_Rename;
+}
 static bool EXWriter_SetPartial(possibly_unused int id, possibly_unused struct string *name, possibly_unused bool partial) { return false; }
+static bool EXWriter_SetPartial_v8(possibly_unused struct string *name, possibly_unused bool partial) { return false; }
+static void *EXWriter_ResolveSetPartial(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_SetPartial_v8 : (void *)EXWriter_SetPartial;
+}
 static bool EXWriter_SetInt(possibly_unused int id, possibly_unused struct string *name, possibly_unused int data) { return false; }
+static bool EXWriter_SetInt_v8(possibly_unused struct string *name, possibly_unused int data) { return false; }
+static void *EXWriter_ResolveSetInt(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_SetInt_v8 : (void *)EXWriter_SetInt;
+}
 static bool EXWriter_SetFloat(possibly_unused int id, possibly_unused struct string *name, possibly_unused float data) { return false; }
+static bool EXWriter_SetFloat_v8(possibly_unused struct string *name, possibly_unused float data) { return false; }
+static void *EXWriter_ResolveSetFloat(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_SetFloat_v8 : (void *)EXWriter_SetFloat;
+}
 static bool EXWriter_SetString(possibly_unused int id, possibly_unused struct string *name, possibly_unused struct string *data) { return false; }
+static bool EXWriter_SetString_v8(possibly_unused struct string *name, possibly_unused struct string *data) { return false; }
+static void *EXWriter_ResolveSetString(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_SetString_v8 : (void *)EXWriter_SetString;
+}
 static bool EXWriter_AddArrayInt(possibly_unused int id, possibly_unused struct string *name, possibly_unused int data) { return false; }
+static bool EXWriter_AddArrayInt_v8(possibly_unused struct string *name, possibly_unused int data) { return false; }
+static void *EXWriter_ResolveAddArrayInt(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_AddArrayInt_v8 : (void *)EXWriter_AddArrayInt;
+}
 static bool EXWriter_AddArrayFloat(possibly_unused int id, possibly_unused struct string *name, possibly_unused float data) { return false; }
+static bool EXWriter_AddArrayFloat_v8(possibly_unused struct string *name, possibly_unused float data) { return false; }
+static void *EXWriter_ResolveAddArrayFloat(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_AddArrayFloat_v8 : (void *)EXWriter_AddArrayFloat;
+}
 static bool EXWriter_AddArrayString(possibly_unused int id, possibly_unused struct string *name, possibly_unused struct string *data) { return false; }
+static bool EXWriter_AddArrayString_v8(possibly_unused struct string *name, possibly_unused struct string *data) { return false; }
+static void *EXWriter_ResolveAddArrayString(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_AddArrayString_v8 : (void *)EXWriter_AddArrayString;
+}
 static bool EXWriter_AddTableFormatInt(possibly_unused int id, possibly_unused struct string *name, possibly_unused struct string *format_name, possibly_unused bool is_key) { return false; }
+static bool EXWriter_AddTableFormatInt_v8(possibly_unused struct string *name, possibly_unused struct string *format_name, possibly_unused bool is_key) { return false; }
+static void *EXWriter_ResolveAddTableFormatInt(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 3 ? (void *)EXWriter_AddTableFormatInt_v8 : (void *)EXWriter_AddTableFormatInt;
+}
 static bool EXWriter_AddTableFormatFloat(possibly_unused int id, possibly_unused struct string *name, possibly_unused struct string *format_name) { return false; }
+static bool EXWriter_AddTableFormatFloat_v8(possibly_unused struct string *name, possibly_unused struct string *format_name) { return false; }
+static void *EXWriter_ResolveAddTableFormatFloat(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_AddTableFormatFloat_v8 : (void *)EXWriter_AddTableFormatFloat;
+}
 static bool EXWriter_AddTableFormatString(possibly_unused int id, possibly_unused struct string *name, possibly_unused struct string *format_name, possibly_unused bool is_key) { return false; }
+static bool EXWriter_AddTableFormatString_v8(possibly_unused struct string *name, possibly_unused struct string *format_name, possibly_unused bool is_key) { return false; }
+static void *EXWriter_ResolveAddTableFormatString(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 3 ? (void *)EXWriter_AddTableFormatString_v8 : (void *)EXWriter_AddTableFormatString;
+}
 static bool EXWriter_AddTableInt(possibly_unused int id, possibly_unused struct string *name, possibly_unused int data) { return false; }
+static bool EXWriter_AddTableInt_v8(possibly_unused struct string *name, possibly_unused int data) { return false; }
+static void *EXWriter_ResolveAddTableInt(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_AddTableInt_v8 : (void *)EXWriter_AddTableInt;
+}
 static bool EXWriter_AddTableFloat(possibly_unused int id, possibly_unused struct string *name, possibly_unused float data) { return false; }
+static bool EXWriter_AddTableFloat_v8(possibly_unused struct string *name, possibly_unused float data) { return false; }
+static void *EXWriter_ResolveAddTableFloat(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_AddTableFloat_v8 : (void *)EXWriter_AddTableFloat;
+}
 static bool EXWriter_AddTableString(possibly_unused int id, possibly_unused struct string *name, possibly_unused struct string *data) { return false; }
+static bool EXWriter_AddTableString_v8(possibly_unused struct string *name, possibly_unused struct string *data) { return false; }
+static void *EXWriter_ResolveAddTableString(const struct ain_hll_function *f)
+{
+	return f->nr_arguments == 2 ? (void *)EXWriter_AddTableString_v8 : (void *)EXWriter_AddTableString;
+}
 
 HLL_LIBRARY(EXWriter,
+	    HLL_EXPORT(Create, EXWriter_Create),
+	    HLL_EXPORT(Close, EXWriter_Close),
 	    HLL_EXPORT(CreateHandle, EXWriter_CreateHandle),
 	    HLL_EXPORT(ReleaseHandle, EXWriter_ReleaseHandle),
-	    HLL_EXPORT(Load, EXWriter_Load),
-	    HLL_EXPORT(Save, EXWriter_Save),
-	    HLL_EXPORT(LoadFromString, EXWriter_LoadFromString),
-	    HLL_EXPORT(SaveToString, EXWriter_SaveToString),
-	    HLL_EXPORT(EraseDefine, EXWriter_EraseDefine),
-	    HLL_EXPORT(Rename, EXWriter_Rename),
-	    HLL_EXPORT(SetPartial, EXWriter_SetPartial),
-	    HLL_EXPORT(SetInt, EXWriter_SetInt),
-	    HLL_EXPORT(SetFloat, EXWriter_SetFloat),
-	    HLL_EXPORT(SetString, EXWriter_SetString),
-	    HLL_EXPORT(AddArrayInt, EXWriter_AddArrayInt),
-	    HLL_EXPORT(AddArrayFloat, EXWriter_AddArrayFloat),
-	    HLL_EXPORT(AddArrayString, EXWriter_AddArrayString),
-	    HLL_EXPORT(AddTableFormatInt, EXWriter_AddTableFormatInt),
-	    HLL_EXPORT(AddTableFormatFloat, EXWriter_AddTableFormatFloat),
-	    HLL_EXPORT(AddTableFormatString, EXWriter_AddTableFormatString),
-	    HLL_EXPORT(AddTableInt, EXWriter_AddTableInt),
-	    HLL_EXPORT(AddTableFloat, EXWriter_AddTableFloat),
-	    HLL_EXPORT(AddTableString, EXWriter_AddTableString));
+	    HLL_OVERLOAD(Load, EXWriter_ResolveLoad),
+	    HLL_OVERLOAD(Save, EXWriter_ResolveSave),
+	    HLL_OVERLOAD(LoadFromString, EXWriter_ResolveLoadFromString),
+	    HLL_OVERLOAD(SaveToString, EXWriter_ResolveSaveToString),
+	    HLL_OVERLOAD(EraseDefine, EXWriter_ResolveEraseDefine),
+	    HLL_OVERLOAD(Rename, EXWriter_ResolveRename),
+	    HLL_OVERLOAD(SetPartial, EXWriter_ResolveSetPartial),
+	    HLL_OVERLOAD(SetInt, EXWriter_ResolveSetInt),
+	    HLL_OVERLOAD(SetFloat, EXWriter_ResolveSetFloat),
+	    HLL_OVERLOAD(SetString, EXWriter_ResolveSetString),
+	    HLL_OVERLOAD(AddArrayInt, EXWriter_ResolveAddArrayInt),
+	    HLL_OVERLOAD(AddArrayFloat, EXWriter_ResolveAddArrayFloat),
+	    HLL_OVERLOAD(AddArrayString, EXWriter_ResolveAddArrayString),
+	    HLL_OVERLOAD(AddTableFormatInt, EXWriter_ResolveAddTableFormatInt),
+	    HLL_OVERLOAD(AddTableFormatFloat, EXWriter_ResolveAddTableFormatFloat),
+	    HLL_OVERLOAD(AddTableFormatString, EXWriter_ResolveAddTableFormatString),
+	    HLL_OVERLOAD(AddTableInt, EXWriter_ResolveAddTableInt),
+	    HLL_OVERLOAD(AddTableFloat, EXWriter_ResolveAddTableFloat),
+	    HLL_OVERLOAD(AddTableString, EXWriter_ResolveAddTableString));
 
 
 static bool FileDialog_OpenLoadDialog(struct string **load_file_name,
@@ -1009,6 +1197,7 @@ static bool ADVEngine_LoadByFile(possibly_unused struct string *file_path,
 		possibly_unused struct string *function_name) { return false; }
 static bool ADVEngine_LoadByText(possibly_unused struct string *text) { return false; }
 static void ADVEngine_Release(void) {}
+static bool ADVEngine_IsExistIf(void) { return false; }
 static bool ADVEngine_IsExistLowerIf(void) { return false; }
 static int ADVEngine_NumofStep(void) { return 0; }
 static int ADVEngine_NumofStep_fn(possibly_unused struct string *fn) { return 0; }
@@ -1017,6 +1206,20 @@ static void *ADVEngine_ResolveNumofStep(const struct ain_hll_function *f)
 	return f->nr_arguments == 1 ? (void *)ADVEngine_NumofStep_fn : (void *)ADVEngine_NumofStep;
 }
 static struct string *ADVEngine_GetStepText(possibly_unused int step) { return string_ref(&EMPTY_STRING); }
+static void ADVEngine_GetEmptyOut_i(struct string **out, possibly_unused int step)
+{
+	if (out) {
+		if (*out) free_string(*out);
+		*out = string_ref(&EMPTY_STRING);
+	}
+}
+static void ADVEngine_GetEmptyOut_s(struct string **out, possibly_unused struct string *key)
+{
+	if (out) {
+		if (*out) free_string(*out);
+		*out = string_ref(&EMPTY_STRING);
+	}
+}
 static void ADVEngine_GetStepText_v6(struct string **out, possibly_unused struct string *fn, possibly_unused int step)
 {
 	if (out) {
@@ -1026,7 +1229,11 @@ static void ADVEngine_GetStepText_v6(struct string **out, possibly_unused struct
 }
 static void *ADVEngine_ResolveGetStepText(const struct ain_hll_function *f)
 {
-	return f->nr_arguments == 3 ? (void *)ADVEngine_GetStepText_v6 : (void *)ADVEngine_GetStepText;
+	if (f->nr_arguments == 3)
+		return (void *)ADVEngine_GetStepText_v6;
+	if (f->nr_arguments == 2 && f->return_type.data == AIN_VOID)
+		return (void *)ADVEngine_GetEmptyOut_i;
+	return (void *)ADVEngine_GetStepText;
 }
 static void ADVEngine_OpenFunctionFile(possibly_unused int step) {}
 static void ADVEngine_OpenFunctionFile_v6(possibly_unused struct string *fn, possibly_unused int step) {}
@@ -1043,7 +1250,11 @@ static void *ADVEngine_ResolveGetCodeType(const struct ain_hll_function *f)
 static struct string *ADVEngine_GetMessage(possibly_unused int step) { return string_ref(&EMPTY_STRING); }
 static void *ADVEngine_ResolveGetMessage(const struct ain_hll_function *f)
 {
-	return f->nr_arguments == 3 ? (void *)ADVEngine_GetStepText_v6 : (void *)ADVEngine_GetMessage;
+	if (f->nr_arguments == 3)
+		return (void *)ADVEngine_GetStepText_v6;
+	if (f->nr_arguments == 2 && f->return_type.data == AIN_VOID)
+		return (void *)ADVEngine_GetEmptyOut_i;
+	return (void *)ADVEngine_GetMessage;
 }
 static bool ADVEngine_BindFunction(possibly_unused int step) { return false; }
 static bool ADVEngine_BindFunction_v6(possibly_unused struct string *fn, possibly_unused int step) { return false; }
@@ -1054,7 +1265,11 @@ static void *ADVEngine_ResolveBindFunction(const struct ain_hll_function *f)
 static struct string *ADVEngine_GetFuncName(possibly_unused int step) { return string_ref(&EMPTY_STRING); }
 static void *ADVEngine_ResolveGetFuncName(const struct ain_hll_function *f)
 {
-	return f->nr_arguments == 3 ? (void *)ADVEngine_GetStepText_v6 : (void *)ADVEngine_GetFuncName;
+	if (f->nr_arguments == 3)
+		return (void *)ADVEngine_GetStepText_v6;
+	if (f->nr_arguments == 2 && f->return_type.data == AIN_VOID)
+		return (void *)ADVEngine_GetEmptyOut_i;
+	return (void *)ADVEngine_GetFuncName;
 }
 static int ADVEngine_CreateDelegateObjectID(possibly_unused int step) { return -1; }
 static int ADVEngine_CreateDelegateObjectID_v6(possibly_unused struct string *fn, possibly_unused int step) { return -1; }
@@ -1122,10 +1337,32 @@ static void *ADVEngine_ResolveGetArgString(const struct ain_hll_function *f)
 	return f->nr_arguments == 4 ? (void *)ADVEngine_GetArgumentValue_string_v6 : (void *)ADVEngine_GetArgumentValue_string;
 }
 static struct string *ADVEngine_GetIfFuncName(possibly_unused int step) { return string_ref(&EMPTY_STRING); }
+static void *ADVEngine_ResolveGetIfFuncName(const struct ain_hll_function *f)
+{
+	if (f->nr_arguments == 3)
+		return (void *)ADVEngine_GetStepText_v6;
+	if (f->nr_arguments == 2 && f->return_type.data == AIN_VOID)
+		return (void *)ADVEngine_GetEmptyOut_i;
+	return (void *)ADVEngine_GetIfFuncName;
+}
 static struct string *ADVEngine_GetIfFuncArg(possibly_unused int step) { return string_ref(&EMPTY_STRING); }
+static void *ADVEngine_ResolveGetIfFuncArg(const struct ain_hll_function *f)
+{
+	if (f->nr_arguments == 3)
+		return (void *)ADVEngine_GetStepText_v6;
+	if (f->nr_arguments == 2 && f->return_type.data == AIN_VOID)
+		return (void *)ADVEngine_GetEmptyOut_i;
+	return (void *)ADVEngine_GetIfFuncArg;
+}
 static int ADVEngine_GetIfValue(possibly_unused int step) { return 0; }
 static bool ADVEngine_IsLowerIf(possibly_unused int step) { return false; }
 static struct string *ADVEngine_GetAttribute(possibly_unused struct string *key) { return string_ref(&EMPTY_STRING); }
+static void *ADVEngine_ResolveGetAttribute(const struct ain_hll_function *f)
+{
+	if (f->nr_arguments == 2 && f->return_type.data == AIN_VOID)
+		return (void *)ADVEngine_GetEmptyOut_s;
+	return (void *)ADVEngine_GetAttribute;
+}
 
 HLL_LIBRARY(ADVEngine,
 	    HLL_EXPORT(NumofFunctionName, ADVEngine_NumofFunctionName),
@@ -1139,6 +1376,7 @@ HLL_LIBRARY(ADVEngine,
 	    HLL_EXPORT(LoadByFile, ADVEngine_LoadByFile),
 	    HLL_EXPORT(LoadByText, ADVEngine_LoadByText),
 	    HLL_EXPORT(Release, ADVEngine_Release),
+	    HLL_EXPORT(IsExistIf, ADVEngine_IsExistIf),
 	    HLL_EXPORT(IsExistLowerIf, ADVEngine_IsExistLowerIf),
 	    HLL_OVERLOAD(NumofStep, ADVEngine_ResolveNumofStep),
 	    HLL_OVERLOAD(GetStepText, ADVEngine_ResolveGetStepText),
@@ -1152,8 +1390,8 @@ HLL_LIBRARY(ADVEngine,
 	    HLL_OVERLOAD(GetArgumentValue_float, ADVEngine_ResolveGetArgFloat),
 	    HLL_OVERLOAD(GetArgumentValue_bool, ADVEngine_ResolveGetArgBool),
 	    HLL_OVERLOAD(GetArgumentValue_string, ADVEngine_ResolveGetArgString),
-	    HLL_EXPORT(GetIfFuncName, ADVEngine_GetIfFuncName),
-	    HLL_EXPORT(GetIfFuncArg, ADVEngine_GetIfFuncArg),
+	    HLL_OVERLOAD(GetIfFuncName, ADVEngine_ResolveGetIfFuncName),
+	    HLL_OVERLOAD(GetIfFuncArg, ADVEngine_ResolveGetIfFuncArg),
 	    HLL_EXPORT(GetIfValue, ADVEngine_GetIfValue),
 	    HLL_EXPORT(IsLowerIf, ADVEngine_IsLowerIf),
-	    HLL_EXPORT(GetAttribute, ADVEngine_GetAttribute));
+	    HLL_OVERLOAD(GetAttribute, ADVEngine_ResolveGetAttribute));

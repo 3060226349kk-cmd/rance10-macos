@@ -116,6 +116,18 @@ static enum ain_data_type normalize_v12_array_leaf_type(enum ain_data_type type)
 static const char *array_leaf_type_name(enum ain_data_type leaf_data, int struct_type)
 {
 	switch (leaf_data) {
+	case AIN_VOID:
+	case AIN_INT:
+	case AIN_REF_INT:
+	case AIN_FLOAT:
+	case AIN_REF_FLOAT:
+	case AIN_STRING:
+	case AIN_REF_STRING:
+	case AIN_BOOL:
+	case AIN_REF_BOOL:
+	case AIN_LONG_INT:
+	case AIN_REF_LONG_INT:
+		return "";
 	case AIN_STRUCT:
 	case AIN_REF_STRUCT:
 	case AIN_IFACE:
@@ -139,6 +151,16 @@ static const char *array_leaf_type_name(enum ain_data_type leaf_data, int struct
 		return (struct_type >= 0 && struct_type < ain->nr_structures)
 			? ain->structures[struct_type].name : "";
 	}
+}
+
+static bool v14_array_needs_x4_type(const struct ain_type *t)
+{
+	while (t && t->data == AIN_ARRAY && t->array_type)
+		t = t->array_type;
+	if (!t)
+		return false;
+	return t->array_type != NULL || t->data == AIN_WRAP || t->data == AIN_OPTION
+		|| t->data == AIN_REF_ARRAY || t->data == AIN_REF_OPTION;
 }
 
 struct interned_x4_type {
@@ -830,7 +852,7 @@ static struct rsave_heap_array *array_page_to_rsave(struct page *page, int slot)
 		leaf_data = normalize_v12_array_leaf_type(leaf_data);
 		o->rank_minus_1 = depth;
 		o->data_type = leaf_data;
-		if (ain->version >= 14) {
+		if (ain->version >= 14 && v14_array_needs_x4_type(&page->array.element_type)) {
 			o->struct_type.name = encode_x4_type(&page->array.element_type);
 		} else {
 			o->struct_type.name = xstrdup(array_leaf_type_name(leaf_data, struct_type));
@@ -1049,7 +1071,7 @@ static int save_rsave_image(const char *key, const char *path)
 		return 0;
 	}
 
-	bool encrypt = true;
+	bool encrypt = !AIN_VERSION_GTE(ain, 6, 0);
 	int compression_level = 1;
 	enum savefile_error error = rsave_write(save, fp, encrypt, compression_level);
 	rsave_free(save);
@@ -1216,7 +1238,7 @@ static void delete_heap(void)
 		}
 		heap[i].ref = 0;
 		heap[i].seq = 0;
-		heap[i].has_delegate_target = false;
+		heap_clear_delegate_refs((int)i);
 	}
 
 	heap_free_ptr = 0;
@@ -1455,7 +1477,7 @@ static void load_rsave_array(int slot, struct rsave_heap_array *a, int32_t versi
 		data_type = normalize_v12_array_leaf_type(data_type);
 	struct page *page;
 	struct ain_type decoded_v14;
-	if (ain->version >= 14 && a->struct_type.name && decode_x4_type(a->struct_type.name, &decoded_v14)) {
+	if (ain->version >= 11 && a->struct_type.name && decode_x4_type(a->struct_type.name, &decoded_v14)) {
 		page = alloc_page(ARRAY_PAGE, AIN_ARRAY, a->nr_slots);
 		page->array.struct_type = decoded_v14.struc;
 		page->array.rank = 1;
@@ -1582,16 +1604,23 @@ static void load_rsave_delegate(int slot, struct rsave_heap_delegate *d, struct 
 		page->delegate.end = d->end;
 		for (int i = 0; i < d->nr_entries; i++) {
 			int obj = d->entries[i].object;
-			int fun = resolve_rsave_function(d->entries[i].function.name, 0, false, -1);
-			if (fun < 0)
-				VM_ERROR("Failed to load VM image: delegate function '%s' not found",
-					 display_sjis0(d->entries[i].function.name ? d->entries[i].function.name : ""));
-			int seq = 0;
-			if (obj >= 0) {
-				if (delegate_target_matches_function(save, obj, fun))
-					seq = obj + 1;
-				else
-					seq = -1;
+			const char *fname = d->entries[i].function.name;
+			int fun = -1;
+			int seq = -1;
+			if (!fname || !fname[0]) {
+				obj = -1;
+			} else {
+				fun = resolve_rsave_function(fname, 0, false, -1);
+				if (fun < 0)
+					VM_ERROR("Failed to load VM image: delegate function '%s' not found",
+						 display_sjis0(fname));
+				seq = 0;
+				if (obj >= 0) {
+					if (delegate_target_matches_function(save, obj, fun))
+						seq = obj + 1;
+					else
+						seq = -1;
+				}
 			}
 			page->values[i * 4 + 0].i = obj;
 			page->values[i * 4 + 1].i = fun;
@@ -1966,6 +1995,32 @@ static void load_json_image(const char *key, const char *path)
 	cJSON_Delete(save);
 }
 
+/* Record active DG_CALL call-stack frames from rsave < v14 so DG_CALL can
+ * detect and strip native Windows Sys42/Sys43 cursor slots lazily at return
+ * time, after the callee has popped its own expression temporaries.
+ */
+static void record_resumed_dg_call_frames(const struct rsave *save)
+{
+	if (save->version >= 14 || ain->nr_delegates <= 0 || call_stack_ptr < 2)
+		return;
+	int dg_width = instruction_width(DG_CALL);
+	if (dg_width <= 0)
+		return;
+	for (int i = 0; i < call_stack_ptr - 1; i++) {
+		uint32_t ret = call_stack[i + 1].return_address;
+		uint32_t caller_addr = ain->functions[call_stack[i].fno].address;
+		if (ret >= (uint32_t)dg_width && ret <= ain->code_size
+				&& ret - (uint32_t)dg_width >= caller_addr
+				&& get_opcode(ret - (uint32_t)dg_width) == DG_CALL) {
+			int callee_obj = call_stack[i + 1].has_struct_page
+				? call_stack[i + 1].struct_page : -1;
+			vm_delegate_record_resumed_frame(
+				i + 1, ret - (uint32_t)dg_width,
+				call_stack[i + 1].fno, callee_obj);
+		}
+	}
+}
+
 static enum savefile_error load_rsave_image(const char *key, const char *path)
 {
 	char *full_path = savedir_path(path);
@@ -1981,6 +2036,7 @@ static enum savefile_error load_rsave_image(const char *key, const char *path)
 	load_rsave_heap(save, key);
 	load_rsave_call_stack(save);
 	load_rsave_stack(save);
+	record_resumed_dg_call_frames(save);
 	rsave_free(save);
 	return SAVEFILE_SUCCESS;
 }
@@ -2060,6 +2116,7 @@ static void repair_evenicle_rance_resume_skills(void)
 void vm_load_image(const char *key, const char *path)
 {
 	dg_callbegin_pending = false;
+	vm_delegate_reset_call_stack();
 	// First, try to read as a rsave.
 	enum savefile_error error = load_rsave_image(key, path);
 	switch (error) {
@@ -2097,7 +2154,8 @@ static struct page *load_json_image_comments(const char *key, const char *path, 
 	union vm_value dims = { .i = cJSON_GetArraySize(comments) };
 	struct page *array = alloc_array(1, &dims, AIN_ARRAY_STRING, 0, false);
 	for (int i = 0; i < dims.i; i++) {
-		int slot = heap_alloc_slot(VM_STRING);
+		int slot = array->values[i].i;
+		free_string(heap[slot].s);
 		cJSON *jstr = type_check(cJSON_String, cJSON_GetArrayItem(comments, i));
 		char *str = cJSON_GetStringValue(jstr);
 		if (!str || !str[0]) {
@@ -2105,7 +2163,6 @@ static struct page *load_json_image_comments(const char *key, const char *path, 
 		} else {
 			heap[slot].s = make_string(str, strlen(str));
 		}
-		array->values[i].i = slot;
 	}
 
 	*success = 1;
@@ -2132,13 +2189,13 @@ static struct page *load_rsave_image_comments(const char *key, const char *path,
 	struct page *array = alloc_array(1, &dims, AIN_ARRAY_STRING, 0, false);
 	bool src_is_gbk = rsave_detect_is_gbk(save, key);
 	for (int i = 0; i < dims.i; i++) {
-		int slot = heap_alloc_slot(VM_STRING);
+		int slot = array->values[i].i;
+		free_string(heap[slot].s);
 		if (!save->comments[i] || !save->comments[i][0]) {
 			heap[slot].s = string_ref(&EMPTY_STRING);
 		} else {
 			heap[slot].s = save_decode_vm_string(save->comments[i], strlen(save->comments[i]), src_is_gbk);
 		}
-		array->values[i].i = slot;
 	}
 	rsave_free(save);
 	return array;
@@ -2210,7 +2267,7 @@ static int write_rsave_image_comments(const char *key, const char *path, struct 
 		return 0;
 	}
 
-	bool encrypt = true;
+	bool encrypt = !AIN_VERSION_GTE(ain, 6, 0);
 	int compression_level = 1;
 	error = rsave_write(save, fp, encrypt, compression_level);
 	rsave_free(save);

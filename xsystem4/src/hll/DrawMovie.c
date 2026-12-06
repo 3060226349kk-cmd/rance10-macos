@@ -102,12 +102,15 @@ static void DrawMovie3_UpdateVolume_float(float volume)
 
 static void *DrawMovie3_ResolveUpdateVolume(const struct ain_hll_function *f)
 {
+	if (f->nr_arguments == 0)
+		return DrawMovie2_UpdateVolume;
 	if (f->nr_arguments == 1 && f->arguments[0].type.data == AIN_FLOAT)
 		return DrawMovie3_UpdateVolume_float;
 	return DrawMovie3_UpdateVolume;
 }
 
 HLL_LIBRARY(DrawMovie,
+	    HLL_EXPORT(_ModuleFini, DrawMovie_Release),
 	    HLL_EXPORT(Release, DrawMovie_Release),
 	    HLL_EXPORT(Load, DrawMovie_Load),
 	    HLL_EXPORT(Run, DrawMovie_Run),
@@ -118,6 +121,7 @@ HLL_LIBRARY(DrawMovie,
 	);
 
 HLL_LIBRARY(DrawMovie2,
+	    HLL_EXPORT(_ModuleFini, DrawMovie_Release),
 	    HLL_EXPORT(Release, DrawMovie_Release),
 	    HLL_EXPORT(Load, DrawMovie_Load),
 	    HLL_EXPORT(Run, DrawMovie_Run),
@@ -130,6 +134,7 @@ HLL_LIBRARY(DrawMovie2,
 	);
 
 HLL_LIBRARY(DrawMovie3,
+	    HLL_EXPORT(_ModuleFini, DrawMovie_Release),
 	    HLL_EXPORT(Release, DrawMovie_Release),
 	    HLL_EXPORT(Load, DrawMovie_Load),
 	    HLL_EXPORT(Run, DrawMovie_Run),

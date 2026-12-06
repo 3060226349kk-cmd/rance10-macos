@@ -409,6 +409,7 @@ int main(void) {
 #include "vm/page.h"
 
 bool game_maman, game_haharanman;
+bool game_escalayer_reboot, game_pascha3, game_night_remaster, game_rance01, game_haruka;
 int load_globals_from_gsave(struct gsave *save, const char *key, const char *group, int *count);
 struct ain *ain;
 union vm_value *stack;
@@ -498,7 +499,8 @@ int main(void)
     check_group(false, "MAMAN_EXTRA", "MAMAN_EXTRA_DATA", false);
     game_haharanman = true;
     check_group(true, "MIBOUJIN_EXTRA", "MIBOUJIN_EXTRA_DATA", true);
-    check_group(true, "MIBOUJIN_USER", "MIBOUJIN_USER_DATA", false);
+    check_group(true, "MIBOUJIN_USER", "MIBOUJIN_USER_DATA", true);
+    check_group(true, "MIBOUJIN_ENQUETE", "MIBOUJIN_ENQUETE_DATA", false);
     game_haharanman = false;
     check_group(true, "TYOUKOU3_EXTRA", "TYOUKOU3_EXTRA_DATA", false);
     puts("OK");
@@ -543,6 +545,8 @@ int main(void) {{
     assert(afa_is_mod_archive("rance10cgbfyy3.afa"));
     assert(afa_is_mod_archive("Rance10MODCG.afa"));
     assert(afa_is_mod_archive("Rance10ModFlat.afa"));
+    assert(afa_is_mod_archive("Rance10AmsIcons.afa"));
+    assert(afa_is_mod_archive("/data/rance10amsicons.afa"));
     assert(!afa_is_mod_archive("Rance10CG.afa"));
     assert(!afa_is_mod_archive("Rance10Flat.afa"));
     assert(!afa_is_mod_archive("MamanCG.afa"));
@@ -832,6 +836,1102 @@ int main(void) {
             [ROOT / "src/parts/scrollbar.c", *LIBSYS4_CORE],
             [f"-I{ROOT / 'src/parts'}", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lz", "-lm"],
         )
+        self.assertEqual(out.strip(), "OK")
+
+    def test_maman_mixed_parts_display_text(self):
+        # Verify system4.c wires parts_set_mixed_display_text(game_maman) after apply_game_specific_hacks(ain).
+        system4_src = (ROOT / "src/system4.c").read_text(encoding="utf-8")
+        mixed_start = system4_src.rindex("parts_set_mixed_display_text(")
+        mixed_call = system4_src[mixed_start:system4_src.index(");", mixed_start)]
+        for flag in (
+            "game_maman",
+            "game_haharanman",
+            "game_escalayer_reboot",
+            "game_pascha3",
+            "game_night_remaster",
+            "game_evenicle2_rance",
+            "game_rance01",
+        ):
+            self.assertIn(flag, mixed_call)
+
+        def c_esc(b: bytes) -> str:
+            return "".join(f"\\x{x:02x}" for x in b)
+
+        cp932_exit_l1 = c_esc("ゲームを終了しますか？".encode("cp932"))
+        cp932_exit_l2 = c_esc("※セーブされていないデータは失われます".encode("cp932"))
+        cp932_locked = c_esc("？？？".encode("cp932"))
+        cp932_recall_exit = c_esc("回想を終了します".encode("cp932"))
+        cp932_music1 = c_esc("飛べない風船 ～Reach not think～ (short)".encode("cp932"))
+        cp932_music2 = c_esc("ウェルカムママン".encode("cp932"))
+        # Real CP932 UI/EX strings from sibling partial-CN releases:
+        cp932_hhr_recall = c_esc("初めての召喚".encode("cp932"))
+        cp932_hhr_music = c_esc("緋桜咲きて遠き空に憂う".encode("cp932"))
+        cp932_esca_music = c_esc("侵略する帝国".encode("cp932"))
+        cp932_esca_dex = c_esc("属性：生物系 出没：閂市街".encode("cp932"))
+        cp932_yk_exit = c_esc("このまま終了しますか？".encode("cp932"))
+        cp932_yk_skill = c_esc("モンスター感知Ⅰ".encode("cp932"))
+        cp932_e2r_chapter = c_esc("ランス外伝　イブニクル２".encode("cp932"))
+        cp932_r01_cfg = c_esc("クイックセーブ時に確認をおこなう".encode("cp932"))
+
+        utf8_exit_l1 = c_esc("ゲームを終了しますか？".encode("utf-8"))
+        utf8_exit_l2 = c_esc("※セーブされていないデータは失われます".encode("utf-8"))
+        utf8_locked = c_esc("？？？".encode("utf-8"))
+        utf8_recall_exit = c_esc("回想を終了します".encode("utf-8"))
+        utf8_music1 = c_esc("飛べない風船 ～Reach not think～ (short)".encode("utf-8"))
+        utf8_music2 = c_esc("ウェルカムママン".encode("utf-8"))
+        utf8_hhr_recall = c_esc("初めての召喚".encode("utf-8"))
+        utf8_hhr_music = c_esc("緋桜咲きて遠き空に憂う".encode("utf-8"))
+        utf8_esca_music = c_esc("侵略する帝国".encode("utf-8"))
+        utf8_esca_dex = c_esc("属性：生物系 出没：閂市街".encode("utf-8"))
+        utf8_yk_exit = c_esc("このまま終了しますか？".encode("utf-8"))
+        utf8_yk_skill = c_esc("モンスター感知Ⅰ".encode("utf-8"))
+        utf8_e2r_chapter = c_esc("ランス外伝　イブニクル２".encode("utf-8"))
+        utf8_r01_cfg = c_esc("クイックセーブ時に確認をおこなう".encode("utf-8"))
+
+        gbk_titles = [
+            c_esc(t.encode("gbk"))
+            for t in ("失意的真生", "奶牛妈妈", "处理热烈的思念", "麻衣完结", "真.end", "真生", "汐梨", "麻衣", "实")
+        ]
+        gbk_titles_init = ", ".join(f'"{t}"' for t in gbk_titles)
+
+        harness = f"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "parts/text.c"
+#include "parts/construction.c"
+
+bool game_evenicle_rance_cn = false;
+bool gfx_text_advance_edges = false;
+static struct string *drawn = NULL;
+static char last_built_text[512];
+
+void gfx_register_reset_callback(gfx_reset_callback cb, void *user) {{ (void)cb; (void)user; }}
+void gfx_unregister_reset_callback(gfx_reset_callback cb, void *user) {{ (void)cb; (void)user; }}
+bool gfx_remap_texture(Texture *t) {{ (void)t; return false; }}
+void gfx_init_texture_rgba(Texture *t, int w, int h, SDL_Color color) {{
+    t->handle = 1; t->w = w; t->h = h; (void)color;
+}}
+void gfx_delete_texture(Texture *t) {{ t->handle = 0; }}
+void gfx_fill_with_alpha(Texture *t, int x, int y, int w, int h, int r, int g, int b, int a) {{
+    (void)t; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; (void)a;
+}}
+void gfx_fill_amap(Texture *t, int x, int y, int w, int h, int a) {{
+    (void)t; (void)x; (void)y; (void)w; (void)h; (void)a;
+}}
+float gfx_size_text(struct text_style *ts, const char *text) {{ (void)ts; (void)text; return 12.0f; }}
+float gfx_render_text_mode(Texture *t, float x, int y, char *text, struct text_style *ts, enum text_render_mode mode) {{
+    (void)t; (void)x; (void)y; (void)ts; (void)mode;
+    snprintf(last_built_text, sizeof(last_built_text), "%s", text);
+    return 12.0f;
+}}
+float gfx_size_char(struct text_style *ts, const char *ch) {{ (void)ts; (void)ch; return 12.0f; }}
+float gfx_render_text_edge_only(Texture *t, float x, int y, char *ch, struct text_style *ts) {{
+    (void)t; (void)x; (void)y; (void)ch; (void)ts; return 12.0f;
+}}
+float gfx_render_text_core_only(Texture *t, float x, int y, char *ch, struct text_style *ts) {{
+    (void)t; (void)x; (void)y; (void)ts;
+    string_append_cstr(&drawn, ch, strlen(ch));
+    return 12.0f;
+}}
+void parts_set_dims(struct parts *parts, struct parts_common *common, int w, int h) {{
+    (void)parts; common->w = w; common->h = h;
+}}
+void parts_dirty(struct parts *parts) {{ (void)parts; }}
+
+static void check_converted_utf8(const char *cp932_src, const char *expected_utf8)
+{{
+    char *prepared = parts_prepare_display_text(cp932_src);
+    assert(prepared != NULL);
+    char *u = cjk2utf(prepared, strlen(prepared), true);
+    assert(!strcmp(u, expected_utf8));
+    free(u);
+
+    // Also exercise build_text() (used by C_ACTIVITY_TEXT / Recall / Confirm dialogs).
+    struct parts_construction_process cproc = {{0}};
+    cproc.common.texture.handle = 1;
+    cproc.common.texture.w = 640;
+    cproc.common.texture.h = 64;
+    struct string *s = make_string(cp932_src, strlen(cp932_src));
+    struct parts_cp_text op = {{ .text = s, .style = {{ .size = 24.0f, .scale_x = 1.0f }} }};
+    last_built_text[0] = '\\0';
+    assert(build_text(&cproc, &op, RENDER_BLEND_ALPHA));
+    assert(!strcmp(last_built_text, prepared));
+    free_string(s);
+
+    // Also exercise parts_text_append().
+    struct parts part = {{0}};
+    struct parts_text pt = {{ .ts = {{ .size = 24.0f, .scale_x = 1.0f }} }};
+    drawn = make_string("", 0);
+    s = make_string(cp932_src, strlen(cp932_src));
+    parts_text_append(&part, &pt, s);
+    assert(!strcmp(drawn->text, prepared));
+    free_string(drawn);
+    free_string(s);
+    parts_text_free(&pt);
+    free(prepared);
+}}
+
+int main(void)
+{{
+    sys4_set_text_gbk(true);
+    sys4_set_source_utf8(false);
+
+    // Default (non-Maman): line 2 and locked ??? are NOT converted.
+    assert(!parts_uses_mixed_display_text());
+    assert(parts_prepare_display_text("{cp932_exit_l2}") == NULL);
+    assert(parts_prepare_display_text("{cp932_locked}") == NULL);
+
+    // Heartful Maman CN: mixed display text converts CP932 UI strings cleanly.
+    parts_set_mixed_display_text(true);
+    assert(parts_uses_mixed_display_text());
+    check_converted_utf8("{cp932_exit_l1}", "{utf8_exit_l1}");
+    check_converted_utf8("{cp932_exit_l2}", "{utf8_exit_l2}");
+    check_converted_utf8("{cp932_locked}", "{utf8_locked}");
+    check_converted_utf8("{cp932_recall_exit}", "{utf8_recall_exit}");
+    check_converted_utf8("{cp932_music1}", "{utf8_music1}");
+    check_converted_utf8("{cp932_music2}", "{utf8_music2}");
+    check_converted_utf8("{cp932_hhr_recall}", "{utf8_hhr_recall}");
+    check_converted_utf8("{cp932_hhr_music}", "{utf8_hhr_music}");
+    check_converted_utf8("{cp932_esca_music}", "{utf8_esca_music}");
+    check_converted_utf8("{cp932_esca_dex}", "{utf8_esca_dex}");
+    check_converted_utf8("{cp932_yk_exit}", "{utf8_yk_exit}");
+    check_converted_utf8("{cp932_yk_skill}", "{utf8_yk_skill}");
+    check_converted_utf8("{cp932_e2r_chapter}", "{utf8_e2r_chapter}");
+    check_converted_utf8("{cp932_r01_cfg}", "{utf8_r01_cfg}");
+
+    // Unlocked GBK Recall titles and GBK character nameplates must stay unchanged (0 false positives).
+    const char *gbk_titles[] = {{ {gbk_titles_init} }};
+    for (size_t i = 0; i < sizeof(gbk_titles) / sizeof(gbk_titles[0]); i++) {{
+        assert(parts_prepare_display_text(gbk_titles[i]) == NULL);
+    }}
+
+    // Disabled in UTF-8 mode, in JP mode, and after parts_text_end_session().
+    sys4_set_source_utf8(true);
+    assert(!parts_uses_mixed_display_text());
+    assert(parts_prepare_display_text("{cp932_locked}") == NULL);
+    sys4_set_source_utf8(false);
+
+    sys4_set_text_gbk(false);
+    assert(!parts_uses_mixed_display_text());
+    assert(parts_prepare_display_text("{cp932_locked}") == NULL);
+    sys4_set_text_gbk(true);
+
+    parts_text_end_session();
+    assert(!parts_uses_mixed_display_text());
+    puts("OK");
+    return 0;
+}}
+"""
+        out = compile_and_run(
+            harness,
+            [*LIBSYS4_CORE],
+            [f"-I{ROOT / 'src'}", f"-I{ROOT / 'src/parts'}",
+             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lz", "-lm"],
+        )
+        self.assertEqual(out.strip(), "OK")
+
+    def test_maman_full_cg_extra_save_encoding_matrix(self):
+        def c_esc(b: bytes) -> str:
+            return "".join(f"\\x{x:02x}" for x in b)
+
+        recall_key = "管理／日数／失意の真生"
+        cg_key = "イベ／汐梨／イベ／搾乳／部屋／ブラ／目閉じ"
+        cfg_group = "コンフィグデータ"
+        fn_name = "■回想関数取得"
+
+        harness = f"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "system4/ain.h"
+#include "savedata.h"
+#include "system4/savefile.h"
+#include "system4/string.h"
+#include "system4/utfsjis.h"
+#include "vm.h"
+#include "vm/heap.h"
+#include "vm/page.h"
+
+bool game_maman, game_haharanman;
+bool game_escalayer_reboot, game_pascha3, game_night_remaster, game_rance01, game_haruka;
+int load_globals_from_gsave(struct gsave *save, const char *key, const char *group, int *count);
+struct ain *ain;
+union vm_value *stack;
+int32_t stack_ptr;
+
+union vm_value global_get(int i) {{ return heap[0].page->values[i]; }}
+void global_set(int i, union vm_value val, bool dtors) {{ (void)dtors; heap[0].page->values[i] = val; }}
+union vm_value stack_pop(void) {{ abort(); }}
+union vm_value vm_copy(union vm_value val, enum ain_data_type type) {{ (void)val; (void)type; abort(); }}
+void vm_call(int fno, int slot) {{ (void)fno; (void)slot; abort(); }}
+_Noreturn void _vm_error(const char *fmt, ...) {{ (void)fmt; abort(); }}
+
+static void run_case(bool gbk_mode, bool utf8_mode, bool ain_ids_gbk,
+                     const char *saved_recall, const char *saved_cg,
+                     const char *expected_recall, const char *expected_cg,
+                     int leading_ascii_strings)
+{{
+    sys4_set_text_gbk(gbk_mode);
+    sys4_set_source_utf8(utf8_mode);
+    game_maman = true;
+    game_haharanman = false;
+
+    char *groups[] = {{
+        "MAMAN_EXTRA_DATA",
+        ain_ids_gbk ? "{c_esc(cfg_group.encode('gbk'))}" : "{c_esc(cfg_group.encode('cp932'))}",
+    }};
+    struct ain_function funcs[] = {{
+        {{ .name = ain_ids_gbk ? "{c_esc(fn_name.encode('gbk'))}" : "{c_esc(fn_name.encode('cp932'))}" }},
+    }};
+    struct ain_variable key_list_member = {{
+        .name = "m_aszList", .type = {{ .data = AIN_ARRAY_STRING, .rank = 1 }},
+    }};
+    struct ain_variable cg_members[] = {{
+        {{ .name = "m_aszBase", .type = {{ .data = AIN_ARRAY_STRING, .rank = 1 }} }},
+        {{ .name = "m_aszCutIn", .type = {{ .data = AIN_ARRAY_STRING, .rank = 1 }} }},
+    }};
+    struct ain_struct structures[] = {{
+        {{ .name = "C_KEY_LIST", .constructor = -1, .destructor = -1, .nr_members = 1, .members = &key_list_member }},
+        {{ .name = "C_COLLECTED_CG_LIST", .constructor = -1, .destructor = -1, .nr_members = 2, .members = cg_members }},
+    }};
+    struct ain_variable globals[] = {{
+        {{ .name = "g_cGlobalKeyList", .group_index = 0, .type = {{ .data = AIN_STRUCT, .struc = 0 }} }},
+        {{ .name = "g_cCollectedCgList", .group_index = 0, .type = {{ .data = AIN_STRUCT, .struc = 1 }} }},
+    }};
+    struct ain script = {{
+        .version = 8,
+        .nr_globals = 2, .globals = globals,
+        .nr_structures = 2, .structures = structures,
+        .nr_global_groups = 2, .global_group_names = groups,
+        .nr_functions = 1, .functions = funcs,
+    }};
+    ain = &script;
+
+    struct gsave *save = gsave_create(7, "MAMAN_EXTRA", 1, "MAMAN_EXTRA_DATA");
+    // Optionally prepend >64 ASCII strings so encoding detection must skip ASCII entries.
+    for (int i = 0; i < leading_ascii_strings; i++) {{
+        char buf[32];
+        snprintf(buf, sizeof(buf), "ASCII_KEY_%03d", i);
+        struct string *as = make_string(buf, strlen(buf));
+        gsave_add_string(save, as);
+        free_string(as);
+    }}
+
+    struct string *s_rec = make_string(saved_recall, strlen(saved_recall));
+    struct string *s_cg = make_string(saved_cg, strlen(saved_cg));
+    int32_t rec_idx = gsave_add_string(save, s_rec);
+    int32_t cg_idx = gsave_add_string(save, s_cg);
+    free_string(s_rec);
+    free_string(s_cg);
+
+    // Build g_cGlobalKeyList.m_aszList = [saved_recall]
+    struct gsave_array_value *rec_vals = xmalloc(sizeof(*rec_vals));
+    rec_vals[0] = (struct gsave_array_value){{ .type = AIN_STRING, .value = rec_idx }};
+    int32_t *rec_dim = xmalloc(sizeof(*rec_dim));
+    *rec_dim = 1;
+    struct gsave_flat_array *rec_flat = xmalloc(sizeof(*rec_flat));
+    *rec_flat = (struct gsave_flat_array){{ .type = AIN_STRING, .nr_values = 1, .values = rec_vals }};
+    struct gsave_array rec_arr = {{ .rank = 1, .dimensions = rec_dim, .nr_flat_arrays = 1, .flat_arrays = rec_flat }};
+    struct gsave_keyval rec_kv = {{ .name = xstrdup("m_aszList"), .type = AIN_ARRAY_STRING, .value = gsave_add_array(save, &rec_arr) }};
+    struct gsave_record rec_record = {{
+        .type = GSAVE_RECORD_STRUCT, .nr_indices = 1, .indices = xmalloc(sizeof(int32_t)),
+        .struct_index = gsave_add_struct_def(save, &structures[0]),
+    }};
+    rec_record.indices[0] = gsave_add_keyval(save, &rec_kv);
+
+    // Build g_cCollectedCgList.m_aszBase = [saved_cg], m_aszCutIn = []
+    struct gsave_array_value *cg_vals = xmalloc(sizeof(*cg_vals));
+    cg_vals[0] = (struct gsave_array_value){{ .type = AIN_STRING, .value = cg_idx }};
+    int32_t *cg_dim = xmalloc(sizeof(*cg_dim));
+    *cg_dim = 1;
+    struct gsave_flat_array *cg_flat = xmalloc(sizeof(*cg_flat));
+    *cg_flat = (struct gsave_flat_array){{ .type = AIN_STRING, .nr_values = 1, .values = cg_vals }};
+    struct gsave_array cg_arr = {{ .rank = 1, .dimensions = cg_dim, .nr_flat_arrays = 1, .flat_arrays = cg_flat }};
+    struct gsave_array empty_arr = {{ .rank = -1 }};
+    struct gsave_keyval cg_kv0 = {{ .name = xstrdup("m_aszBase"), .type = AIN_ARRAY_STRING, .value = gsave_add_array(save, &cg_arr) }};
+    struct gsave_keyval cg_kv1 = {{ .name = xstrdup("m_aszCutIn"), .type = AIN_ARRAY_STRING, .value = gsave_add_array(save, &empty_arr) }};
+    struct gsave_record cg_record = {{
+        .type = GSAVE_RECORD_STRUCT, .nr_indices = 2, .indices = xmalloc(2 * sizeof(int32_t)),
+        .struct_index = gsave_add_struct_def(save, &structures[1]),
+    }};
+    cg_record.indices[0] = gsave_add_keyval(save, &cg_kv0);
+    cg_record.indices[1] = gsave_add_keyval(save, &cg_kv1);
+
+    gsave_add_globals_record(save, 2);
+    save->globals[0] = (struct gsave_global){{
+        .name = xstrdup("g_cGlobalKeyList"), .type = AIN_STRUCT, .value = gsave_add_record(save, &rec_record),
+    }};
+    save->globals[1] = (struct gsave_global){{
+        .name = xstrdup("g_cCollectedCgList"), .type = AIN_STRUCT, .value = gsave_add_record(save, &cg_record),
+    }};
+
+    int count = 0;
+    assert(load_globals_from_gsave(save, "MAMAN_EXTRA", "MAMAN_EXTRA_DATA", &count) && count == 2);
+
+    struct page *loaded_rec = heap_get_page(heap_get_page(global_get(0).i)->values[0].i);
+    struct page *loaded_cg = heap_get_page(heap_get_page(global_get(1).i)->values[0].i);
+    int exp_rec_slot = heap_alloc_slot(VM_STRING);
+    heap[exp_rec_slot].s = make_string(expected_recall, strlen(expected_recall));
+    int exp_cg_slot = heap_alloc_slot(VM_STRING);
+    heap[exp_cg_slot].s = make_string(expected_cg, strlen(expected_cg));
+
+    assert(array_find(loaded_rec, 0, 1, vm_int(exp_rec_slot), 0, -1) == 0);
+    assert(array_find(loaded_cg, 0, 1, vm_int(exp_cg_slot), 0, -1) == 0);
+
+    heap_unref(global_get(0).i);
+    heap_unref(global_get(1).i);
+    heap_unref(exp_rec_slot);
+    heap_unref(exp_cg_slot);
+    gsave_free(save);
+}}
+
+int main(void)
+{{
+    heap_init();
+    heap[0].ref = 1;
+    heap_set_page(0, alloc_page(GLOBAL_PAGE, 0, 2));
+
+    const char *rec_cp = "{c_esc(recall_key.encode('cp932'))}";
+    const char *cg_cp  = "{c_esc(cg_key.encode('cp932'))}";
+    const char *rec_gb = "{c_esc(recall_key.encode('gbk'))}";
+    const char *cg_gb  = "{c_esc(cg_key.encode('gbk'))}";
+
+    // 1. Online CDN CN Maman (GBK text, CP932 .ain/.ex keys) + JP CP932 full-CG save (with >64 leading ASCII strings)
+    run_case(true, false, false, rec_cp, cg_cp, rec_cp, cg_cp, 80);
+    // 2. Online CDN CN Maman + GBK full-CG save (from another CN site / older xsystem4)
+    run_case(true, false, false, rec_gb, cg_gb, rec_cp, cg_cp, 80);
+    // 3. UTF-8 CN Maman + JP CP932 full-CG save
+    run_case(true, true, false, rec_cp, cg_cp, rec_gb, cg_gb, 0);
+    // 4. UTF-8 CN Maman + GBK full-CG save
+    run_case(true, true, false, rec_gb, cg_gb, rec_gb, cg_gb, 0);
+    // 5. Fully-GBK-identifier CN Maman + JP CP932 full-CG save
+    run_case(true, false, true, rec_cp, cg_cp, rec_gb, cg_gb, 0);
+    // 6. Fully-GBK-identifier CN Maman + GBK full-CG save
+    run_case(true, false, true, rec_gb, cg_gb, rec_gb, cg_gb, 0);
+    // 7. Original JP Maman + CP932 and GBK full-CG saves
+    run_case(false, false, false, rec_cp, cg_cp, rec_cp, cg_cp, 0);
+    run_case(false, false, false, rec_gb, cg_gb, rec_cp, cg_cp, 0);
+
+    // 8. Mixed-encoding Maman_Extra.sav (native CP932 Recall + native CP932 CG alongside
+    //    20 dominant GBK CG entries): must preserve native CP932 entries verbatim AND
+    //    normalize imported GBK entries to CP932, then survive a resave+reload cleanly!
+    {{
+        sys4_set_text_gbk(true);
+        sys4_set_source_utf8(false);
+        game_maman = true;
+        game_haharanman = false;
+        char *groups[] = {{ "MAMAN_EXTRA_DATA", "{c_esc(cfg_group.encode('cp932'))}" }};
+        struct ain_function funcs[] = {{
+            {{ .name = "{c_esc(fn_name.encode('cp932'))}" }},
+            {{ .name = (char *)rec_cp }},
+        }};
+        struct ain_variable key_list_member = {{
+            .name = "m_aszList", .type = {{ .data = AIN_ARRAY_STRING, .rank = 1 }},
+        }};
+        struct ain_variable cg_members[] = {{
+            {{ .name = "m_aszBase", .type = {{ .data = AIN_ARRAY_STRING, .rank = 1 }} }},
+            {{ .name = "m_aszCutIn", .type = {{ .data = AIN_ARRAY_STRING, .rank = 1 }} }},
+        }};
+        struct ain_struct structures[] = {{
+            {{ .name = "C_KEY_LIST", .constructor = -1, .destructor = -1, .nr_members = 1, .members = &key_list_member }},
+            {{ .name = "C_COLLECTED_CG_LIST", .constructor = -1, .destructor = -1, .nr_members = 2, .members = cg_members }},
+        }};
+        struct ain_variable globals[] = {{
+            {{ .name = "g_cGlobalKeyList", .group_index = 0, .type = {{ .data = AIN_STRUCT, .struc = 0 }} }},
+            {{ .name = "g_cCollectedCgList", .group_index = 0, .type = {{ .data = AIN_STRUCT, .struc = 1 }} }},
+        }};
+        struct ain script = {{
+            .version = 8,
+            .nr_globals = 2, .globals = globals,
+            .nr_structures = 2, .structures = structures,
+            .nr_global_groups = 2, .global_group_names = groups,
+            .nr_functions = 2, .functions = funcs,
+        }};
+        ain = &script;
+
+        struct gsave *save = gsave_create(7, "MAMAN_EXTRA", 1, "MAMAN_EXTRA_DATA");
+        // Dominant GBK strings first so file-level gsave_detect_is_gbk() chooses GBK!
+        int32_t cg_indices[22];
+        for (int i = 0; i < 20; i++) {{
+            struct string *sg = make_string(cg_gb, strlen(cg_gb));
+            cg_indices[i] = gsave_add_string(save, sg);
+            free_string(sg);
+        }}
+        struct string *sc_cp = make_string(cg_cp, strlen(cg_cp));
+        cg_indices[20] = gsave_add_string(save, sc_cp);
+        free_string(sc_cp);
+        struct string *sr_cp = make_string(rec_cp, strlen(rec_cp));
+        int32_t rec_cp_idx = gsave_add_string(save, sr_cp);
+        free_string(sr_cp);
+        struct string *sr_gb = make_string(rec_gb, strlen(rec_gb));
+        int32_t rec_gb_idx = gsave_add_string(save, sr_gb);
+        free_string(sr_gb);
+
+        struct gsave_array_value *rec_vals = xmalloc(2 * sizeof(*rec_vals));
+        rec_vals[0] = (struct gsave_array_value){{ .type = AIN_STRING, .value = rec_cp_idx }};
+        rec_vals[1] = (struct gsave_array_value){{ .type = AIN_STRING, .value = rec_gb_idx }};
+        int32_t *rec_dim = xmalloc(sizeof(*rec_dim)); *rec_dim = 2;
+        struct gsave_flat_array *rec_flat = xmalloc(sizeof(*rec_flat));
+        *rec_flat = (struct gsave_flat_array){{ .type = AIN_STRING, .nr_values = 2, .values = rec_vals }};
+        struct gsave_array rec_arr = {{ .rank = 1, .dimensions = rec_dim, .nr_flat_arrays = 1, .flat_arrays = rec_flat }};
+        struct gsave_keyval rec_kv = {{ .name = xstrdup("m_aszList"), .type = AIN_ARRAY_STRING, .value = gsave_add_array(save, &rec_arr) }};
+        struct gsave_record rec_record = {{
+            .type = GSAVE_RECORD_STRUCT, .nr_indices = 1, .indices = xmalloc(sizeof(int32_t)),
+            .struct_index = gsave_add_struct_def(save, &structures[0]),
+        }};
+        rec_record.indices[0] = gsave_add_keyval(save, &rec_kv);
+
+        struct gsave_array_value *cg_vals = xmalloc(21 * sizeof(*cg_vals));
+        for (int i = 0; i < 21; i++)
+            cg_vals[i] = (struct gsave_array_value){{ .type = AIN_STRING, .value = cg_indices[i] }};
+        int32_t *cg_dim = xmalloc(sizeof(*cg_dim)); *cg_dim = 21;
+        struct gsave_flat_array *cg_flat = xmalloc(sizeof(*cg_flat));
+        *cg_flat = (struct gsave_flat_array){{ .type = AIN_STRING, .nr_values = 21, .values = cg_vals }};
+        struct gsave_array cg_arr = {{ .rank = 1, .dimensions = cg_dim, .nr_flat_arrays = 1, .flat_arrays = cg_flat }};
+        struct gsave_array empty_arr = {{ .rank = -1 }};
+        struct gsave_keyval cg_kv0 = {{ .name = xstrdup("m_aszBase"), .type = AIN_ARRAY_STRING, .value = gsave_add_array(save, &cg_arr) }};
+        struct gsave_keyval cg_kv1 = {{ .name = xstrdup("m_aszCutIn"), .type = AIN_ARRAY_STRING, .value = gsave_add_array(save, &empty_arr) }};
+        struct gsave_record cg_record = {{
+            .type = GSAVE_RECORD_STRUCT, .nr_indices = 2, .indices = xmalloc(2 * sizeof(int32_t)),
+            .struct_index = gsave_add_struct_def(save, &structures[1]),
+        }};
+        cg_record.indices[0] = gsave_add_keyval(save, &cg_kv0);
+        cg_record.indices[1] = gsave_add_keyval(save, &cg_kv1);
+
+        gsave_add_globals_record(save, 2);
+        save->globals[0] = (struct gsave_global){{
+            .name = xstrdup("g_cGlobalKeyList"), .type = AIN_STRUCT, .value = gsave_add_record(save, &rec_record),
+        }};
+        save->globals[1] = (struct gsave_global){{
+            .name = xstrdup("g_cCollectedCgList"), .type = AIN_STRUCT, .value = gsave_add_record(save, &cg_record),
+        }};
+
+        int count = 0;
+        assert(load_globals_from_gsave(save, "MAMAN_EXTRA", "MAMAN_EXTRA_DATA", &count) && count == 2);
+        struct page *loaded_rec = heap_get_page(heap_get_page(global_get(0).i)->values[0].i);
+        struct page *loaded_cg = heap_get_page(heap_get_page(global_get(1).i)->values[0].i);
+        // BOTH the originally-CP932 and originally-GBK recall & CG entries must equal native CP932!
+        assert(!strcmp(heap[loaded_rec->values[0].i].s->text, rec_cp));
+        assert(!strcmp(heap[loaded_rec->values[1].i].s->text, rec_cp));
+        for (int i = 0; i < 21; i++)
+            assert(!strcmp(heap[loaded_cg->values[i].i].s->text, cg_cp));
+
+        heap_unref(global_get(0).i);
+        heap_unref(global_get(1).i);
+        gsave_free(save);
+    }}
+
+    puts("OK");
+    return 0;
+}}
+"""
+        out = compile_and_run(
+            harness,
+            [ROOT / "src/savedata.c", ROOT / "src/util.c", ROOT / "src/heap.c", ROOT / "src/page.c", ROOT / "src/vm_v12.c",
+             ROOT / "src/cJSON.c", ROOT / "subprojects/libsys4/src/savefile.c", *LIBSYS4_CORE],
+            ["-DRELEASE", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lz", "-lm"],
+        )
+        self.assertEqual(out.strip(), "OK")
+
+    def test_passregister_cross_encoding_lookup(self):
+        import tempfile
+
+        def c_esc(b: bytes) -> str:
+            return "".join(f"\\x{x:02x}" for x in b)
+
+        bgm_cp = c_esc("01_メインテーマ".encode("cp932"))
+        bgm_gb = c_esc("01_メインテーマ".encode("gbk"))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            harness = f"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hll.h"
+#include "system4/ain.h"
+#include "system4/string.h"
+#include "system4/utfsjis.h"
+#include "vm.h"
+#include "vm/heap.h"
+#include "vm/page.h"
+#include "xsystem4.h"
+
+struct ain *ain;
+struct config config;
+bool game_maman = true, game_haharanman = false;
+bool game_escalayer_reboot = false, game_pascha3 = false, game_night_remaster = false;
+bool game_rance01 = false, game_haruka = false;
+union vm_value *stack;
+int32_t stack_ptr;
+extern struct static_library lib_PassRegister;
+
+union vm_value global_get(int i) {{ (void)i; return (union vm_value){{0}}; }}
+void global_set(int i, union vm_value val, bool dtors) {{ (void)i; (void)val; (void)dtors; }}
+union vm_value stack_pop(void) {{ abort(); }}
+union vm_value vm_copy(union vm_value val, enum ain_data_type type) {{ (void)val; (void)type; abort(); }}
+void vm_call(int fno, int slot) {{ (void)fno; (void)slot; abort(); }}
+_Noreturn void _vm_error(const char *fmt, ...) {{ (void)fmt; abort(); }}
+
+static void *find_pr(const char *name) {{
+    for (struct static_hll_function *f = lib_PassRegister.functions; f->name; f++)
+        if (!strcmp(f->name, name))
+            return f->fun;
+    abort();
+}}
+
+int main(void)
+{{
+    config.save_dir = "{tmpdir}";
+    sys4_set_text_gbk(true);
+
+    bool (*set_file)(int, struct string *) = find_pr("SetFileName");
+    bool (*reg_text)(int, struct string *) = find_pr("RegistText");
+    bool (*unreg_text)(int, struct string *) = find_pr("UnregistText");
+    bool (*exist_text)(int, struct string *) = find_pr("ExistText");
+    void (*fini)(void) = find_pr("_ModuleFini");
+
+    struct string *fn = make_string("Maman_AFBGMMode.asd", strlen("Maman_AFBGMMode.asd"));
+    struct string *cp = make_string("{bgm_cp}", strlen("{bgm_cp}"));
+    struct string *gb = make_string("{bgm_gb}", strlen("{bgm_gb}"));
+
+    // Register CP932 key, reload from disk, verify both CP932 and GBK lookups succeed.
+    assert(set_file(2, fn));
+    assert(reg_text(2, cp));
+    fini();
+    assert(set_file(2, fn));
+    assert(exist_text(2, cp));
+    assert(exist_text(2, gb));
+    // Re-registering equivalent GBK key must not create duplicate; unreg removes it.
+    assert(reg_text(2, gb));
+    assert(unreg_text(2, gb));
+    assert(!exist_text(2, cp));
+    assert(!exist_text(2, gb));
+
+    // Reverse direction: save GBK key on disk, verify CP932 lookup matches.
+    assert(reg_text(2, gb));
+    fini();
+    assert(set_file(2, fn));
+    assert(exist_text(2, gb));
+    assert(exist_text(2, cp));
+
+    fini();
+    free_string(fn);
+    free_string(cp);
+    free_string(gb);
+    puts("OK");
+    return 0;
+}}
+"""
+            out = compile_and_run(
+                harness,
+                [ROOT / "src/hll/PassRegister.c", ROOT / "src/savedata.c", ROOT / "src/util.c",
+                 ROOT / "src/heap.c", ROOT / "src/page.c", ROOT / "src/vm_v12.c",
+                 ROOT / "src/cJSON.c", ROOT / "subprojects/libsys4/src/savefile.c", *LIBSYS4_CORE],
+                ["-DRELEASE", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lz", "-lm"],
+            )
+            self.assertEqual(out.strip(), "OK")
+
+    def test_sibling_games_extra_save_raw_lookup_keys(self):
+        def c_esc(b: bytes) -> str:
+            return "".join(f"\\x{x:02x}" for x in b)
+
+        cases = [
+            ("haharanman", 14, "MIBOUJIN_USER", "MIBOUJIN_USER_DATA", "管理／ＥＶ／エンディング"),
+            ("escalayer_reboot", 6, "ESCA_OMAKE", "ESCA_OMAKE_DATA", "沙由香０１／部屋Ｈ／視姦"),
+            ("escalayer_reboot", 6, "ESCA_USER", "ESCA_USER_DATA", "凌辱イベント／初回"),
+            ("pascha3", 6, "PC3_OMAKE", "PC3_OMAKE_DATA", "ＥＶ／リリアム／０１／０１"),
+            ("pascha3", 6, "PC3_USER", "PC3_USER_DATA", "勲章キー／ＣＧモード１００％"),
+            ("night_remaster", 14, "seEfa0ea?d8sdvaAekfe", "SaveGroup_MemModeInfo", "ＥＶ／元／E00001"),
+            ("rance01", 6, "仮キー名", "共有データ", "シィル／学生服Ｈ"),
+            ("haruka", 5, "超昂閃忍セーブキー", "SomeFlag", "ハルカ／初回Ｈ"),
+        ]
+        cfg_group = "コンフィグデータ"
+        fn_marker = "■システム初期化"
+
+        case_calls = []
+        for flag, ver, key_s, grp_s, lookup_s in cases:
+            case_calls.append(
+                f'verify_sibling("{flag}", {ver}, '
+                f'"{c_esc(key_s.encode("cp932"))}", "{c_esc(key_s.encode("gbk"))}", '
+                f'"{c_esc(grp_s.encode("cp932"))}", "{c_esc(grp_s.encode("gbk"))}", '
+                f'"{c_esc(lookup_s.encode("cp932"))}", "{c_esc(lookup_s.encode("gbk"))}");'
+            )
+        calls_src = "\n    ".join(case_calls)
+
+        harness = f"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "system4/ain.h"
+#include "savedata.h"
+#include "system4/savefile.h"
+#include "system4/string.h"
+#include "system4/utfsjis.h"
+#include "vm.h"
+#include "vm/heap.h"
+#include "vm/page.h"
+#include "xsystem4.h"
+
+void apply_game_specific_hacks(struct ain *ain);
+struct config config;
+bool message_layout_init_rance03(struct ain *a) {{ (void)a; return false; }}
+void escalayer_reboot_replace_cn_ui_text(struct string **s, int n) {{ (void)s; (void)n; }}
+
+int load_globals_from_gsave(struct gsave *save, const char *key, const char *group, int *count);
+struct ain *ain;
+union vm_value *stack;
+int32_t stack_ptr;
+
+union vm_value global_get(int i) {{ return heap[0].page->values[i]; }}
+void global_set(int i, union vm_value val, bool dtors) {{ (void)dtors; heap[0].page->values[i] = val; }}
+union vm_value stack_pop(void) {{ abort(); }}
+union vm_value vm_copy(union vm_value val, enum ain_data_type type) {{ (void)val; (void)type; abort(); }}
+void vm_call(int fno, int slot) {{ (void)fno; (void)slot; abort(); }}
+_Noreturn void _vm_error(const char *fmt, ...) {{ (void)fmt; abort(); }}
+
+static void reset_flags(void)
+{{
+    game_maman = false;
+    game_haharanman = false;
+    game_escalayer_reboot = false;
+    game_pascha3 = false;
+    game_night_remaster = false;
+    game_rance01 = false;
+    game_haruka = false;
+}}
+
+static void set_flag(const char *name)
+{{
+    reset_flags();
+    if (!strcmp(name, "haharanman")) game_haharanman = true;
+    else if (!strcmp(name, "escalayer_reboot")) game_escalayer_reboot = true;
+    else if (!strcmp(name, "pascha3")) game_pascha3 = true;
+    else if (!strcmp(name, "night_remaster")) game_night_remaster = true;
+    else if (!strcmp(name, "rance01")) game_rance01 = true;
+    else if (!strcmp(name, "haruka")) game_haruka = true;
+    else abort();
+}}
+
+static void run_one(const char *flag, int ver, bool ain_ids_gbk,
+                    const char *ain_key, const char *ain_grp,
+                    const char *save_key, const char *save_grp,
+                    const char *saved_val, const char *expected_val)
+{{
+    sys4_set_text_gbk(true);
+    sys4_set_source_utf8(false);
+    set_flag(flag);
+
+    char *groups[] = {{
+        (char *)ain_grp,
+        ain_ids_gbk ? "{c_esc(cfg_group.encode('gbk'))}" : "{c_esc(cfg_group.encode('cp932'))}",
+    }};
+    struct ain_function funcs[] = {{
+        {{ .name = ain_ids_gbk ? "{c_esc(fn_marker.encode('gbk'))}" : "{c_esc(fn_marker.encode('cp932'))}" }},
+    }};
+    struct ain_type elem_str = {{ .data = AIN_STRING }};
+    struct ain_variable globals[] = {{
+        {{
+            .name = "g_keys",
+            .group_index = 0,
+            .type = ver >= 12
+                ? (struct ain_type){{ .data = AIN_ARRAY, .rank = 1, .array_type = &elem_str }}
+                : (struct ain_type){{ .data = AIN_ARRAY_STRING, .rank = 1 }},
+        }},
+    }};
+    struct ain script = {{
+        .version = ver,
+        .nr_globals = 1, .globals = globals,
+        .nr_global_groups = 2, .global_group_names = groups,
+        .nr_functions = 1, .functions = funcs,
+    }};
+    ain = &script;
+
+    struct gsave *save = gsave_create(7, save_key, 1, save_grp);
+    struct string *sv = make_string(saved_val, strlen(saved_val));
+    int32_t idx = gsave_add_string(save, sv);
+    free_string(sv);
+
+    struct gsave_array_value *vals = xmalloc(sizeof(*vals));
+    vals[0] = (struct gsave_array_value){{ .type = AIN_STRING, .value = idx }};
+    int32_t *dim = xmalloc(sizeof(*dim));
+    *dim = 1;
+    struct gsave_flat_array *flat = xmalloc(sizeof(*flat));
+    *flat = (struct gsave_flat_array){{ .type = AIN_STRING, .nr_values = 1, .values = vals }};
+    struct gsave_array arr = {{ .rank = 1, .dimensions = dim, .nr_flat_arrays = 1, .flat_arrays = flat }};
+
+    gsave_add_globals_record(save, 1);
+    save->globals[0] = (struct gsave_global){{
+        .name = xstrdup("g_keys"),
+        .type = ver >= 12 ? AIN_ARRAY : AIN_ARRAY_STRING,
+        .value = gsave_add_array(save, &arr),
+    }};
+
+    int count = 0;
+    assert(load_globals_from_gsave(save, ain_key, ain_grp, &count) && count == 1);
+    struct page *loaded = heap_get_page(global_get(0).i);
+    assert(loaded && loaded->nr_vars == 1);
+    assert(!strcmp(heap[loaded->values[0].i].s->text, expected_val));
+    heap_unref(global_get(0).i);
+    gsave_free(save);
+}}
+
+static void verify_sibling(const char *flag, int ver,
+                           const char *key_cp, const char *key_gb,
+                           const char *grp_cp, const char *grp_gb,
+                           const char *val_cp, const char *val_gb)
+{{
+    // Partial CN build (CP932 identifiers): JP CP932 save stays CP932, GBK save normalizes to CP932.
+    run_one(flag, ver, false, key_cp, grp_cp, key_cp, grp_cp, val_cp, val_cp);
+    run_one(flag, ver, false, key_cp, grp_cp, key_gb, grp_gb, val_gb, val_cp);
+    // Fully-GBK repack (GBK identifiers): JP CP932 save transcodes to GBK, GBK save stays GBK.
+    run_one(flag, ver, true, key_gb, grp_gb, key_cp, grp_cp, val_cp, val_gb);
+    run_one(flag, ver, true, key_gb, grp_gb, key_gb, grp_gb, val_gb, val_gb);
+}}
+
+static void verify_haruka_detection(void)
+{{
+    struct ain *h = ain_new(5, 0);
+    ain_add_struct(h, "C_CG_DATA_AT_FUNC");
+    ain_add_global(h, "g_FunctionString");
+    ain_add_global(h, "g_cCGData");
+    apply_game_specific_hacks(h);
+    assert(game_haruka);
+    ain_free(h);
+
+    struct ain *other = ain_new(5, 0);
+    ain_add_global(other, "g_other");
+    apply_game_specific_hacks(other);
+    assert(!game_haruka);
+    ain_free(other);
+}}
+
+int main(void)
+{{
+    verify_haruka_detection();
+
+    heap_init();
+    heap[0].ref = 1;
+    heap_set_page(0, alloc_page(GLOBAL_PAGE, 0, 1));
+
+    {calls_src}
+
+    puts("OK");
+    return 0;
+}}
+"""
+        out = compile_and_run(
+            harness,
+            [ROOT / "src/hacks.c", ROOT / "src/savedata.c", ROOT / "src/util.c",
+             ROOT / "src/heap.c", ROOT / "src/page.c", ROOT / "src/vm_v12.c",
+             ROOT / "src/cJSON.c", ROOT / "subprojects/libsys4/src/savefile.c", *LIBSYS4_CORE],
+            ["-DRELEASE", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lz", "-lm"],
+        )
+        self.assertEqual(out.strip(), "OK")
+
+    def test_bold_and_edge_layout_matches_text_surface_manager(self):
+        harness = r"""
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "system4.h"
+#include "system4/ain.h"
+#include "system4/fnl.h"
+#include "system4/hashtable.h"
+#include "system4/string.h"
+#include "system4/utfsjis.h"
+#include "gfx/gfx.h"
+#include "gfx/font.h"
+#include "hll.h"
+#include "xsystem4.h"
+
+struct ain *ain = NULL;
+struct config config;
+bool game_rance02_mg = false;
+bool game_rance6_mg = false;
+bool game_rance7_mg = false;
+bool game_night_remaster, game_evenicle2, game_evenicle2_rance;
+bool game_evenicle, game_evenicle_rance, game_evenicle_gaiden;
+bool game_ixseal, game_oyakorankan, game_tsumamigui3, game_tsumamigui3_jun, game_tsumamigui3_ntr;
+bool game_haharanman, game_rance01, game_rance03, game_rance8, game_rance9;
+struct text_style text_sprite_ts;
+
+struct fnl *fnl_open(const char *path) { (void)path; return NULL; }
+struct font *fnl_font_load(struct fnl *lib, unsigned index) { (void)lib; (void)index; return NULL; }
+void fnl_font_free(struct font *font) { (void)font; }
+void fnl_free(struct fnl *lib) { (void)lib; }
+unsigned fnl_char_to_index(uint16_t code) { (void)code; return 0; }
+void ft_font_init(void) {}
+const char *display_sjis0(const char *sjis) { return sjis ? sjis : ""; }
+void static_library_replace(struct static_library *lib, const char *name, void *fun) {
+    (void)lib; (void)name; (void)fun;
+}
+
+static struct font_size stub_sizes[64];
+static unsigned stub_nr_sizes = 0;
+
+static struct font_size *stub_get_size(struct font *font, float size) {
+    float rounded = roundf(size);
+    for (unsigned i = 0; i < stub_nr_sizes; i++) {
+        if (fabsf(stub_sizes[i].size - rounded) < 0.01f)
+            return &stub_sizes[i];
+    }
+    struct font_size *fs = &stub_sizes[stub_nr_sizes++];
+    memset(fs, 0, sizeof(*fs));
+    fs->size = rounded;
+    fs->y_offset = 0;
+    fs->font = font;
+    fs->glyph_table = ht_create(64);
+    return fs;
+}
+static float stub_actual_size(struct font *font, float size) { (void)font; return roundf(size); }
+static float stub_size_char(struct font_size *size, uint32_t code) {
+    return code < 128 ? size->size * 0.5f : size->size;
+}
+static bool stub_get_glyph(struct font_size *size, struct glyph *dst, uint32_t code, enum font_weight weight) {
+    float adv = stub_size_char(size, code);
+    dst->rect = (Rectangle){ .x = 0, .y = 0, .w = (int)adv, .h = (int)size->size };
+    dst->advance = adv;
+    dst->t[weight] = (Texture){ .handle = 1, .w = (int)adv, .h = (int)size->size };
+    return true;
+}
+static struct font stub_font = {
+    .charmap = CHARMAP_UNICODE,
+    .get_size = stub_get_size,
+    .get_actual_size = stub_actual_size,
+    .get_actual_size_round_down = stub_actual_size,
+    .get_glyph = stub_get_glyph,
+    .size_char = stub_size_char,
+    .size_char_kerning = NULL,
+};
+struct font *ft_font_load(const char *path) { (void)path; return &stub_font; }
+
+struct glyph_draw_record {
+    float x;
+    int y;
+    int w;
+    float scale_x;
+    float edge_width;
+};
+static struct glyph_draw_record draw_log[128];
+static int draw_log_len = 0;
+
+static void reset_draw_log(void) { draw_log_len = 0; }
+
+void gfx_init_texture_rgba(Texture *t, int w, int h, SDL_Color color) { (void)color; t->w = w; t->h = h; t->handle = 1; }
+void gfx_delete_texture(Texture *t) { if (t) t->handle = 0; }
+bool gfx_remap_texture(Texture *t) { return t && t->handle != 0; }
+void gfx_fill(struct texture *dst, int x, int y, int w, int h, int r, int g, int b) {
+    (void)dst; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b;
+}
+void gfx_draw_glyph_mode(Texture *dst, float x, int y, Texture *glyph, SDL_Color color,
+        float scale_x, float edge_width, enum glyph_blend_mode mode) {
+    (void)dst; (void)color; (void)mode;
+    assert(draw_log_len < 128);
+    draw_log[draw_log_len++] = (struct glyph_draw_record){
+        .x = roundf(x),
+        .y = y,
+        .w = glyph->w,
+        .scale_x = scale_x,
+        .edge_width = edge_width,
+    };
+}
+void gfx_draw_glyph(Texture *dst, float x, int y, Texture *glyph, SDL_Color color,
+        float scale_x, float edge_width, bool blend) {
+    gfx_draw_glyph_mode(dst, x, y, glyph, color, scale_x, edge_width,
+            blend ? GLYPH_BLEND : GLYPH_COPY);
+}
+void gfx_draw_glyph_to_amap(Texture *dst, float x, int y, Texture *glyph, Rectangle r, float scale_x) {
+    (void)dst; (void)x; (void)y; (void)glyph; (void)r; (void)scale_x;
+}
+void gfx_draw_glyph_to_pmap(Texture *dst, float x, int y, Texture *glyph, Rectangle r, SDL_Color color, float scale_x) {
+    (void)dst; (void)x; (void)y; (void)glyph; (void)r; (void)color; (void)scale_x;
+}
+
+#include "text.c"
+#include "hll/TextSurfaceManager.c"
+
+static int calc_text_parts_width(const char *sjis, int face, int size, float bold, float edge, int char_space) {
+    int total = 0;
+    int nchars = 0;
+    const char *p = sjis;
+    while (*p) {
+        int len = (SJIS_2BYTE(*p) && p[1] != '\0') ? 2 : 1;
+        struct string *ch = make_string(p, len);
+        int cw = 0;
+        assert(measure_font_width(ch, &cw, face, size, bold, edge));
+        free_string(ch);
+        total += cw + char_space;
+        nchars++;
+        p += len;
+    }
+    return nchars > 0 ? total - char_space : 0;
+}
+
+static void verify_no_clipping(const char *sjis, int nchars, int face, int size,
+        float bold, float edge, int char_space, int expected_pad) {
+    int canvas_w = calc_text_parts_width(sjis, face, size, bold, edge, char_space);
+    struct text_style ts = {
+        .face = face,
+        .size = (float)size,
+        .bold_width = bold,
+        .edge_left = edge,
+        .edge_up = edge,
+        .edge_right = edge,
+        .edge_down = edge,
+        .scale_x = 1.0f,
+        .space_scale_x = 1.0f,
+        .font_spacing = (float)char_space,
+    };
+
+    // gfx_size_char / gfx_size_text must agree with TextSurfaceManager.GetFontWidth.
+    int cw0 = 0;
+    struct string *s0 = make_string(sjis, (SJIS_2BYTE(sjis[0]) && sjis[1]) ? 2 : 1);
+    assert(measure_font_width(s0, &cw0, face, size, bold, edge));
+    free_string(s0);
+    assert(fabsf(gfx_size_char(&ts, sjis) - (float)cw0) < 0.01f);
+    assert(fabsf(gfx_size_text(&ts, sjis) + (nchars - 1) * (float)char_space - (float)canvas_w) < 0.01f);
+
+    // text_style_height must match CASCharSpriteProperty@GetPixelHeight (size + 2 * max(ceil(bold), ceil(edge))).
+    assert(fabsf(text_style_height(&ts) - (float)(size + 2 * expected_pad)) < 0.01f);
+
+    // Render into an exact TextParts_CalcSize-width texture and check dilated bounds.
+    Texture dst = { .handle = 1, .w = canvas_w, .h = size + 2 * expected_pad };
+    reset_draw_log();
+    gfx_render_text_mode(&dst, 0.0f, 0, (char *)sjis, &ts, RENDER_BLEND_ALPHA);
+    int expected_draws = edge > 0.01f ? nchars * 2 : nchars;
+    assert(draw_log_len == expected_draws);
+
+    float min_left = 1e9f;
+    float max_right = -1e9f;
+    int expected_y = expected_pad + gfx_get_fnl_substitute_y_pad(face, (float)size);
+    for (int i = 0; i < draw_log_len; i++) {
+        float dilate = draw_log[i].edge_width > 0.0f ? ceilf(draw_log[i].edge_width) : 0.0f;
+        float left = draw_log[i].x - dilate;
+        float right = draw_log[i].x + (float)draw_log[i].w + dilate;
+        if (left < min_left) min_left = left;
+        if (right > max_right) max_right = right;
+        assert(draw_log[i].y == expected_y);
+    }
+    assert(min_left >= 0.0f);
+    assert(max_right <= (float)canvas_w + 0.01f);
+    // Exact fit on the rightmost character when outline or bold reaches expected_pad.
+    assert(fabsf(max_right - (float)canvas_w) < 0.01f);
+
+    // Single-pass edge/core renders (used by PARTS_TEXT) must advance identically.
+    reset_draw_log();
+    float core_adv = gfx_render_text_core_only(&dst, 0.0f, 0, (char *)sjis, &ts);
+    assert(draw_log_len == nchars);
+    assert(fabsf(core_adv - (float)(canvas_w + char_space)) < 0.01f);
+    for (int i = 0; i < draw_log_len; i++)
+        assert(draw_log[i].y == expected_y);
+
+    if (edge > 0.01f) {
+        reset_draw_log();
+        float edge_adv = gfx_render_text_edge_only(&dst, 0.0f, 0, (char *)sjis, &ts);
+        assert(draw_log_len == nchars);
+        assert(fabsf(edge_adv - core_adv) < 0.01f);
+        for (int i = 0; i < draw_log_len; i++)
+            assert(draw_log[i].y == expected_y);
+    }
+}
+
+int main(void) {
+    memset(&config, 0, sizeof(config));
+    config.text_x_scale = 1.0f;
+    sys4_text_is_gbk = true;
+
+    struct ain dummy_ain = { .version = 11 };
+    ain = &dummy_ain;
+
+    // Mimic Heartful Maman MamanFont.fnl face 258 scale (131/160 = 0.81875 -> round(24 * 0.81875) = 20).
+    float scales[3] = { 123.f / 160.f, 152.f / 200.f, 131.f / 160.f };
+    gfx_font_init();
+    set_fnl_substitute_scales(scales, 3);
+    gfx_text_advance_edges = true;
+
+    // 8 full-width chars ("ウェルカムママン" in CP932) and 5 full-width chars ("独りぼっち").
+    const char track02[] = "\x83\x45\x83\x46\x83\x8b\x83\x4a\x83\x80\x83\x7d\x83\x7d\x83\x93";
+    const char track03[] = "\x93\xc6\x82\xe8\x82\xdb\x82\xc1\x82\xbf";
+
+    // Heartful Maman Music Room list items (bold=0.25, edge=2, space=-4):
+    // canvas_w = 8 * (20 + 4) + 7 * (-4) = 164; track03 = 5 * 24 + 4 * (-4) = 104.
+    assert(calc_text_parts_width(track02, 258, 24, 0.25f, 2.0f, -4) == 164);
+    assert(calc_text_parts_width(track03, 258, 24, 0.25f, 2.0f, -4) == 104);
+    verify_no_clipping(track02, 8, 258, 24, 0.25f, 2.0f, -4, 2);
+    verify_no_clipping(track03, 5, 258, 24, 0.25f, 2.0f, -4, 2);
+
+    // Heartful Maman Music Room top TITLE (bold=0, edge=2, space=-4).
+    verify_no_clipping(track02, 8, 258, 30, 0.0f, 2.0f, -4, 2);
+
+    // Other real MamanPact.afa styles: fractional edge + bold, save/load, confirm, backlog.
+    verify_no_clipping(track03, 5, 258, 20, 0.0f, 1.25f, -4, 2);
+    verify_no_clipping(track03, 5, 258, 25, 0.5f, 1.5f, 0, 2);
+    verify_no_clipping(track03, 5, 258, 22, 1.0f, 2.0f, -2, 2);
+    verify_no_clipping(track03, 5, 258, 30, 0.5f, 2.0f, -1, 2);
+
+    // Bold-only and plain styles.
+    verify_no_clipping(track03, 5, 258, 24, 2.0f, 0.0f, 0, 2);
+    verify_no_clipping(track03, 5, 258, 24, 0.25f, 0.0f, 0, 1);
+    verify_no_clipping(track03, 5, 258, 24, 0.0f, 0.0f, 0, 0);
+
+    // Horizontally scaled text (scale_x > 1 and scale_x < 1) must scale edge padding
+    // consistently with the stretched dilation quad and gfx_size_char()/gfx_size_text().
+    struct text_style stretched = {
+        .face = 0, .size = 20.0f, .bold_width = 1.0f,
+        .edge_left = 1.0f, .edge_up = 1.0f, .edge_right = 1.0f, .edge_down = 1.0f,
+        .scale_x = 2.0f, .space_scale_x = 2.0f, .font_spacing = 0.0f,
+    };
+    assert(fabsf(gfx_size_char(&stretched, "A") - 24.0f) < 0.01f);
+    assert(fabsf(gfx_size_text(&stretched, "AB") - 48.0f) < 0.01f);
+    Texture stretched_dst = { .handle = 1, .w = 48, .h = 22 };
+    reset_draw_log();
+    float stretched_adv = gfx_render_text_mode(&stretched_dst, 0.0f, 0, "AB", &stretched, RENDER_BLEND_ALPHA);
+    assert(fabsf(stretched_adv - 48.0f) < 0.01f);
+    assert(draw_log_len == 4);
+    for (int i = 0; i < draw_log_len; i++) {
+        float dilate_px = ceilf(draw_log[i].edge_width) * draw_log[i].scale_x;
+        assert(draw_log[i].x - dilate_px >= 0.0f);
+        assert(draw_log[i].x + (float)draw_log[i].w * draw_log[i].scale_x + dilate_px <= 48.01f);
+    }
+
+    struct text_style shrunk = stretched;
+    shrunk.scale_x = 0.75f;
+    shrunk.space_scale_x = 0.75f;
+    assert(fabsf(gfx_size_char(&shrunk, "A") - 9.0f) < 0.01f);
+    reset_draw_log();
+    float shrunk_adv = gfx_render_text_mode(&stretched_dst, 0.0f, 0, "AB", &shrunk, RENDER_BLEND_ALPHA);
+    assert(fabsf(shrunk_adv - 18.0f) < 0.01f);
+
+    // Asymmetric SACT2 drop-shadow & negative/NaN safety.
+    struct text_style asym = {
+        .face = 0, .size = 20.0f, .bold_width = 0.0f,
+        .edge_left = 0.0f, .edge_right = 1.0f, .edge_up = 0.0f, .edge_down = 1.0f,
+        .scale_x = 1.0f, .space_scale_x = 1.0f,
+    };
+    assert(fabsf(text_style_height(&asym) - 21.0f) < 0.01f);
+    assert(fabsf(gfx_size_char(&asym, "A") - 11.0f) < 0.01f);
+    gfx_text_advance_edges = false;
+    assert(fabsf(gfx_size_char(&asym, "A") - 10.0f) < 0.01f);
+
+    assert(text_style_side_pad(-1.5f, -0.5f) == 0.0f);
+    assert(text_style_side_pad(NAN, NAN) == 0.0f);
+    assert(text_style_side_pad(2.0f, 0.25f) == 2.0f);
+    assert(text_style_side_pad(0.25f, 1.5f) == 2.0f);
+
+    puts("OK");
+    return 0;
+}
+"""
+        out = compile_and_run(harness, LIBSYS4_CORE, ["-lz", "-lm"])
         self.assertEqual(out.strip(), "OK")
 
 

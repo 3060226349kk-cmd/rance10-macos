@@ -60,6 +60,12 @@ struct ex_table {
 	uint32_t nr_columns;
 	uint32_t nr_rows;
 	struct ex_value **rows;
+	int32_t index_col_cached;
+	bool index_col_resolved;
+	uint32_t row_hash_mask;
+	uint32_t *row_hash_slots;
+	uint32_t col_hash_mask;
+	uint32_t *col_hash_slots;
 };
 
 struct ex_list_item {
@@ -84,8 +90,10 @@ struct ex_tree {
 	union {
 		struct {
 			uint32_t nr_children;
+			uint32_t name_hash_mask;
 			struct ex_value *_children;
 			struct ex_tree *children;
+			uint32_t *name_hash_slots;
 		};
 		struct ex_leaf leaf;
 	};
@@ -99,7 +107,9 @@ struct ex_block {
 
 struct ex {
 	uint32_t nr_blocks;
+	uint32_t name_hash_mask;
 	struct ex_block *blocks;
+	uint32_t *name_hash_slots;
 };
 
 uint8_t *ex_decrypt(const char *path, size_t *size, uint32_t *nr_blocks);
@@ -107,6 +117,8 @@ struct ex *ex_read(const uint8_t *data, size_t size);
 struct ex *ex_read_conv(const uint8_t *data, size_t size, struct string*(*conv)(const char*,size_t));
 struct ex *ex_read_file(const char *path);
 struct ex *ex_read_file_conv(const char *path, struct string*(*conv)(const char*,size_t));
+struct ex *ex_read_block_file(const char *path, const char *block_name);
+struct ex *ex_read_block_file_conv(const char *path, const char *block_name, struct string*(*conv)(const char*,size_t));
 void ex_append(struct ex *base, struct ex *append);
 struct ex *ex_extract_append(struct ex *base, struct ex *append);
 void ex_replace(struct ex *base, struct ex *replace);

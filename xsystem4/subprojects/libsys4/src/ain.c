@@ -68,7 +68,8 @@ void ain_index_functions(struct ain *ain)
 		ht_foreach_value(ain->_func_ht, free);
 		ht_free(ain->_func_ht);
 	}
-	ain->_func_ht = ht_create(1024);
+	int ht_size = ain->nr_functions > 42 ? (ain->nr_functions * 3) / 2 : 64;
+	ain->_func_ht = ht_create(ht_size);
 	for (int i = 0; i < ain->nr_functions; i++) {
 		func_ht_add(ain, i);
 	}
@@ -89,7 +90,8 @@ void ain_index_structures(struct ain *ain)
 	if (ain->_struct_ht) {
 		ht_free(ain->_struct_ht);
 	}
-	ain->_struct_ht = ht_create(1024);
+	int ht_size = ain->nr_structures > 42 ? (ain->nr_structures * 3) / 2 : 64;
+	ain->_struct_ht = ht_create(ht_size);
 	for (int i = 0; i < ain->nr_structures; i++) {
 		struct_ht_add(ain, i);
 	}
@@ -112,7 +114,8 @@ static intptr_t string_ht_add(struct ain *ain, const char *str, intptr_t i)
 
 static void init_string_ht(struct ain *ain)
 {
-	ain->_string_ht = ht_create(1024);
+	int ht_size = ain->nr_strings > 42 ? (ain->nr_strings * 3) / 2 : 64;
+	ain->_string_ht = ht_create(ht_size);
 	for (int i = 0; i < ain->nr_strings; i++) {
 		if (string_ht_add(ain, ain->strings[i]->text, i) != i) {
 			WARNING("Duplicate string in string table");
@@ -242,6 +245,8 @@ err:
 
 int ain_get_struct(struct ain *ain, char *name)
 {
+	if (!ain || !ain->_struct_ht)
+		return -1;
 	return (intptr_t)ht_get(ain->_struct_ht, name, (void*)-1);
 }
 
@@ -928,9 +933,9 @@ static struct ain_function *read_functions(struct ain_reader *r, int count, stru
 		funs[i].address = read_int32(r);
 		// XXX: Fix for broken CN dohnadohna.ain
 		//      Typically 0xFF is not valid as a first byte, so this is probably OK
-		if (r->buf[r->index] == 0xFF) {
-			WARNING("Junk at start of function name: '%s'", r->buf + r->index);
-			while (r->buf[r->index] == 0xFF)
+		if (r->index < r->size && r->buf[r->index] == 0xFF) {
+			WARNING("Junk at start of function name at offset %zu", r->index);
+			while (r->index < r->size && r->buf[r->index] == 0xFF)
 				r->index++;
 		}
 		funs[i].name = read_string(r);
@@ -1098,7 +1103,7 @@ static struct ain_library *read_libraries(struct ain_reader *r, int count)
 
 static struct ain_switch_case *read_switch_cases(struct ain_reader *r, int count, struct ain_switch *parent)
 {
-	struct ain_switch_case *cases = calloc(count, sizeof(struct ain_switch));
+	struct ain_switch_case *cases = calloc(count, sizeof(struct ain_switch_case));
 	for (int i = 0; i < count; i++) {
 		cases[i].value = read_int32(r);
 		cases[i].address = read_int32(r);
@@ -1437,7 +1442,7 @@ uint8_t *ain_read(const char *path, long *len, int *error)
 	fclose(fp);
 
 	// check magic
-	if (!strncmp((char*)buf, "AI2\0\0\0\0", 8)) {
+	if (!memcmp(buf, "AI2\0\0\0\0\0", 8)) {
 		uint8_t *uc = decompress_ain(buf, len);
 		if (!uc) {
 			*error = AIN_INVALID;
@@ -1792,9 +1797,12 @@ void ain_free(struct ain *ain)
 	free(ain->ain_path);
 	free(ain->code);
 
-	ht_foreach_value(ain->_func_ht, free);
-	ht_free(ain->_func_ht);
-	ht_free(ain->_struct_ht);
+	if (ain->_func_ht) {
+		ht_foreach_value(ain->_func_ht, free);
+		ht_free(ain->_func_ht);
+	}
+	if (ain->_struct_ht)
+		ht_free(ain->_struct_ht);
 	if (ain->_string_ht)
 		ht_free(ain->_string_ht);
 

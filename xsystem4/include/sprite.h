@@ -64,6 +64,16 @@ struct sact_sprite {
 	bool suspended;
 	// (optional) Draw plugin bound to this sprite.
 	struct draw_plugin *plugin;
+	// Single-entry hit-test cache for sprite_is_point_in() to avoid repeated
+	// synchronous glReadPixels() calls while the cursor rests on a sprite.
+	struct {
+		GLuint handle;
+		uint32_t ctx_gen;
+		int x;
+		int y;
+		uint8_t alpha;
+		bool valid;
+	} hit_cache;
 };
 
 /*
@@ -79,6 +89,9 @@ void sprite_init_chipmunk(void);
 
 static inline void sprite_dirty(struct sact_sprite *sp)
 {
+	if (!sp)
+		return;
+	sp->hit_cache.valid = false;
 	scene_sprite_dirty(&sp->sp);
 }
 
@@ -93,6 +106,7 @@ int sprite_set_cg_from_file(struct sact_sprite *sp, const char *path);
 int sprite_save_cg(struct sact_sprite *sp, const char *path);
 void sprite_init(struct sact_sprite *sp);
 void sprite_init_color(struct sact_sprite *sp, int w, int h, int r, int g, int b, int a);
+void sprite_init_copy(struct sact_sprite *dst, struct sact_sprite *src);
 void sprite_init_custom(struct sact_sprite *sp);
 void sprite_set_pos(struct sact_sprite *sp, int x, int y);
 void sprite_set_x(struct sact_sprite *sp, int x);

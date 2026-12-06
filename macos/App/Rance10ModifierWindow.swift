@@ -7,15 +7,19 @@ final class Rance10ModifierWindowController {
     private var window: NSWindow?
 
     var isVisible: Bool {
-        window?.isVisible == true
+        guard let window else { return false }
+        return window.isVisible && !window.isMiniaturized
     }
 
     func toggle() {
-        if let existing = window, existing.isVisible && existing.isKeyWindow {
+        let headless = alicehub_macos_is_headless()
+        if let existing = window, existing.isVisible && !existing.isMiniaturized {
             existing.orderOut(nil)
-            for w in NSApp.windows where w !== existing && w.isVisible {
-                w.makeKeyAndOrderFront(nil)
-                break
+            if !headless {
+                for w in NSApp.windows where w !== existing && w.isVisible && !w.isMiniaturized {
+                    w.makeKeyAndOrderFront(nil)
+                    break
+                }
             }
         } else {
             show()
@@ -23,9 +27,20 @@ final class Rance10ModifierWindowController {
     }
 
     func show() {
+        let headless = alicehub_macos_is_headless()
         if let existing = window {
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            if headless {
+                existing.alphaValue = 0.0
+                existing.ignoresMouseEvents = true
+                existing.sharingType = .none
+                existing.order(.below, relativeTo: 0)
+            } else {
+                if existing.isMiniaturized {
+                    existing.deminiaturize(nil)
+                }
+                existing.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
             return
         }
         let rootView = Rance10ModifierRootView()
@@ -43,8 +58,17 @@ final class Rance10ModifierWindowController {
         win.isReleasedWhenClosed = false
         win.minSize = NSSize(width: 620, height: 480)
         win.center()
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if headless {
+            win.alphaValue = 0.0
+            win.ignoresMouseEvents = true
+            win.sharingType = .none
+            win.collectionBehavior.insert([.transient, .ignoresCycle, .stationary])
+            win.animationBehavior = .none
+            win.order(.below, relativeTo: 0)
+        } else {
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         self.window = win
     }
 }
@@ -140,11 +164,13 @@ private struct Rance10ModifierRootView: View {
                         }
                         Divider().padding(.vertical, 4)
                         HStack {
-                            let streamerOn = Rance10Bridge.streamerModeEnabled(in: liveState)
-                            Button(streamerOn ? "主播模式：当前开启（点击关闭）" : "主播模式：当前关闭（点击开启）") {
-                                Rance10Bridge.setStreamerMode(!streamerOn)
-                                refreshFromEngine()
-                                showStatus(!streamerOn ? "已开启主播模式" : "已关闭主播模式")
+                            if Rance10Bridge.isStreamerModeSupported(in: liveState) {
+                                let streamerOn = Rance10Bridge.streamerModeEnabled(in: liveState)
+                                Button(streamerOn ? "主播模式：当前开启（点击关闭）" : "主播模式：当前关闭（点击开启）") {
+                                    Rance10Bridge.setStreamerMode(!streamerOn)
+                                    refreshFromEngine()
+                                    showStatus(!streamerOn ? "已开启主播模式" : "已关闭主播模式")
+                                }
                             }
                             Spacer()
                             Button("清空全部锁定") {

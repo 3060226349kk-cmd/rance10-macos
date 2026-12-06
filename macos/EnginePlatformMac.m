@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
+#include <ctype.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <time.h>
@@ -8,9 +9,11 @@
 #include <string.h>
 
 #include "EnginePlatformMac.h"
+#include <SDL_syswm.h>
 #include <GLES3/gl3.h>
 #include "system4.h"
 #include "system4/cg.h"
+#include "system4/file.h"
 #include "xsystem4.h"
 #include "modifier_api.h"
 
@@ -25,13 +28,21 @@ void gfx_toggle_fullscreen(void);
 void gfx_update_screen_scale(void);
 void gfx_set_wait_vsync(bool wait);
 bool gfx_get_wait_vsync(void);
-void system_service_sync_wait_vsync(bool wait);
+void system_service_persist_wait_vsync(bool wait);
+void system_service_note_frame_presented(void);
 
 static pthread_mutex_t s_cmd_mutex = PTHREAD_MUTEX_INITIALIZER;
 static SDL_Window *s_sdl_window = NULL;
+static __weak NSWindow *s_sdl_nswindow = nil;
+static id<NSObject> s_headless_activity = nil;
+static bool s_headless_fullscreen = false;
+static SDL_Rect s_headless_saved_win_rect = {0, 0, 0, 0};
+static NSWindowStyleMask s_headless_saved_style = 0;
+static bool s_headless_has_saved_style = false;
 static alicehub_macos_window_ready_fn s_window_ready_cb = NULL;
 static bool s_pending_toggle_fullscreen = false;
 static bool s_pending_reset_window = false;
+static bool s_pending_fit_desktop = false;
 static int s_pending_win_w = 0;
 static int s_pending_win_h = 0;
 static bool s_pending_screenshot = false;
@@ -40,6 +51,60 @@ static bool s_pending_vsync_change = false;
 static bool s_vsync_enabled = true;
 static GLint s_last_drawable_vp[4] = {0, 0, 0, 0};
 static uint64_t s_last_frame_end_ns = 0;
+
+bool alicehub_macos_is_headless(void)
+{
+    static int s_cached = -1;
+    if (s_cached < 0) {
+        const char *env = getenv("ALICEHUB_HEADLESS");
+        s_cached = (env && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return s_cached != 0;
+}
+
+static bool is_fast_unpaced_mode(void)
+{
+    const char *env = getenv("ALICEHUB_FAST");
+    return env && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+static NSWindow *resolve_sdl_nswindow(SDL_Window *window)
+{
+    SDL_Window *target_win = window ? window : s_sdl_window;
+    if (target_win) {
+        SDL_SysWMinfo wminfo;
+        SDL_VERSION(&wminfo.version);
+        if (SDL_GetWindowWMInfo(target_win, &wminfo) && wminfo.subsystem == SDL_SYSWM_COCOA && wminfo.info.cocoa.window) {
+            s_sdl_nswindow = wminfo.info.cocoa.window;
+            return wminfo.info.cocoa.window;
+        }
+    }
+    NSWindow *cached = s_sdl_nswindow;
+    if (cached)
+        return cached;
+    Class sdlWinClass = NSClassFromString(@"SDLWindow");
+    for (NSWindow *w in NSApp.windows) {
+        if (sdlWinClass && [w isKindOfClass:sdlWinClass]) {
+            s_sdl_nswindow = w;
+            return w;
+        }
+    }
+    return nil;
+}
+
+static void enforce_headless_nswindow(NSWindow *w)
+{
+    if (!w)
+        return;
+    w.alphaValue = 0.0;
+    w.ignoresMouseEvents = YES;
+    w.sharingType = NSWindowSharingNone;
+    w.collectionBehavior |= (NSWindowCollectionBehaviorTransient |
+                             NSWindowCollectionBehaviorIgnoresCycle |
+                             NSWindowCollectionBehaviorStationary);
+    w.animationBehavior = NSWindowAnimationBehaviorNone;
+    [w orderWindow:NSWindowBelow relativeTo:0];
+}
 
 static void wait_until_uptime_ns(uint64_t target_ns)
 {
@@ -56,26 +121,35 @@ static void wait_until_uptime_ns(uint64_t target_ns)
 
 static void pace_vsync_60fps_on_high_refresh(SDL_Window *window)
 {
-    if (!gfx_get_wait_vsync()) {
+    bool headless = alicehub_macos_is_headless();
+    if (!gfx_get_wait_vsync() || (headless && is_fast_unpaced_mode())) {
         s_last_frame_end_ns = 0;
         return;
     }
     static int s_cached_max_fps = 0;
+    static CGDirectDisplayID s_cached_display_id = 0;
     static uint32_t s_refresh_check_counter = 0;
     if ((s_refresh_check_counter++ & 63u) == 0 && [NSThread isMainThread]) {
         @autoreleasepool {
-            NSScreen *scr = [NSScreen mainScreen];
-            s_cached_max_fps = scr ? (int)scr.maximumFramesPerSecond : 60;
+            NSWindow *nswin = resolve_sdl_nswindow(window);
+            NSScreen *scr = (nswin ? nswin.screen : nil) ?: [NSScreen mainScreen];
+            NSNumber *num = scr ? scr.deviceDescription[@"NSScreenNumber"] : nil;
+            CGDirectDisplayID did = num ? (CGDirectDisplayID)num.unsignedIntValue : 0;
+            int max_fps = scr ? (int)scr.maximumFramesPerSecond : 60;
+            if (did != s_cached_display_id || max_fps != s_cached_max_fps) {
+                s_cached_display_id = did;
+                s_cached_max_fps = max_fps;
+                s_last_frame_end_ns = 0;
+            }
         }
     }
-    // On standard 60Hz displays, SDL_GL_SetSwapInterval(1) hardware-paces at 60Hz directly.
-    // On >65Hz ProMotion displays (120Hz), pace to an exact 16.6667ms (60.0 FPS) cadence
-    // so ProMotion locks cleanly to 60Hz without 120<->60 frame-time judder.
-    if (s_cached_max_fps <= 65) {
+    // On standard 60Hz displays in normal visible mode, SDL_GL_SetSwapInterval(1) hardware-paces
+    // at 60Hz directly. In headless mode SwapInterval is 0 to avoid occluded display-link stalls,
+    // so always pace to 16.6667ms (60.0 FPS) just like >65Hz ProMotion displays.
+    if (!headless && s_cached_max_fps <= 65) {
         s_last_frame_end_ns = 0;
         return;
     }
-    (void)window;
     const uint64_t kFramePeriod60HzNs = 16666667ULL;
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t target_end_ns = (s_last_frame_end_ns > 0) ? (s_last_frame_end_ns + kFramePeriod60HzNs) : 0;
@@ -186,6 +260,21 @@ void alicehub_macos_configure_angle_libraries(void)
         SDL_SetHint(SDL_HINT_OPENGL_ES_DRIVER, "1");
         SDL_SetHint("SDL_MAC_MOUSE_FOCUS_CLICKTHROUGH", "1");
         SDL_SetHint("SDL_MOUSE_FOCUS_CLICKTHROUGH", "1");
+        if (alicehub_macos_is_headless()) {
+            setenv("SDL_AUDIODRIVER", "dummy", 0);
+            setenv("XSYSTEM4_NO_ERROR_BOX", "1", 0);
+            // Pre-initialize SDLApplication in Accessory policy without activateIgnoringOtherApps
+            // so SDL2's Cocoa_RegisterApp() skips Regular policy & foreground activation while
+            // Cocoa_PumpEvents keeps pumping the full AppKit/Menu/SwiftUI runloop every frame.
+            if (NSApp == nil) {
+                Class appCls = NSClassFromString(@"SDLApplication") ?: [NSApplication class];
+                [appCls sharedApplication];
+                [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                [NSApp finishLaunching];
+            } else {
+                [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            }
+        }
         const char *app_name = alicehub_macos_window_title();
         if (app_name)
             SDL_SetHint(SDL_HINT_APP_NAME, app_name);
@@ -233,15 +322,27 @@ void alicehub_macos_prepare_window(SDL_Window *window)
         // Warm up hardware notch metrics before SDL enters borderless fullscreen.
         (void)query_screen_notch_top_points([NSScreen mainScreen]);
         s_sdl_window = window;
+        NSWindow *nswin = resolve_sdl_nswindow(window);
+        if (alicehub_macos_is_headless()) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            enforce_headless_nswindow(nswin);
+            if (!s_headless_activity) {
+                s_headless_activity = [[NSProcessInfo processInfo]
+                    beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                      reason:@"AliceHub Headless Offscreen Verification"];
+            }
+        }
         const char *title = alicehub_macos_window_title();
         if (window && title) {
             SDL_SetWindowTitle(window, title);
         }
-        NSString *iconPath = [[NSBundle mainBundle] pathForResource:@"AppIcon" ofType:@"icns"];
-        if (iconPath) {
-            NSImage *icon = [[NSImage alloc] initWithContentsOfFile:iconPath];
-            if (icon)
-                [NSApp setApplicationIconImage:icon];
+        if (!alicehub_macos_is_headless()) {
+            NSString *iconPath = [[NSBundle mainBundle] pathForResource:@"AppIcon" ofType:@"icns"];
+            if (iconPath) {
+                NSImage *icon = [[NSImage alloc] initWithContentsOfFile:iconPath];
+                if (icon)
+                    [NSApp setApplicationIconImage:icon];
+            }
         }
         alicehub_macos_window_ready_fn cb = NULL;
         pthread_mutex_lock(&s_cmd_mutex);
@@ -252,20 +353,58 @@ void alicehub_macos_prepare_window(SDL_Window *window)
     }
 }
 
+bool alicehub_macos_headless_set_fullscreen(SDL_Window *window, bool enable)
+{
+    if (!window)
+        return false;
+    if (s_headless_fullscreen == enable)
+        return true;
+    @autoreleasepool {
+        NSWindow *nswin = resolve_sdl_nswindow(window);
+        NSScreen *screen = (nswin ? nswin.screen : nil) ?: [NSScreen mainScreen];
+        if (enable) {
+            SDL_GetWindowPosition(window, &s_headless_saved_win_rect.x, &s_headless_saved_win_rect.y);
+            SDL_GetWindowSize(window, &s_headless_saved_win_rect.w, &s_headless_saved_win_rect.h);
+            if (nswin) {
+                s_headless_saved_style = nswin.styleMask;
+                s_headless_has_saved_style = true;
+                nswin.styleMask = NSWindowStyleMaskBorderless;
+            }
+            s_headless_fullscreen = true;
+            if (screen && nswin) {
+                [nswin setFrame:screen.frame display:NO];
+                SDL_SetWindowSize(window, (int)lround(screen.frame.size.width), (int)lround(screen.frame.size.height));
+            }
+        } else {
+            s_headless_fullscreen = false;
+            if (nswin && s_headless_has_saved_style) {
+                nswin.styleMask = s_headless_saved_style;
+            }
+            if (s_headless_saved_win_rect.w > 0 && s_headless_saved_win_rect.h > 0) {
+                SDL_SetWindowSize(window, s_headless_saved_win_rect.w, s_headless_saved_win_rect.h);
+                SDL_SetWindowPosition(window, s_headless_saved_win_rect.x, s_headless_saved_win_rect.y);
+            }
+        }
+        enforce_headless_nswindow(nswin);
+    }
+    gfx_update_screen_scale();
+    return true;
+}
+
+bool alicehub_macos_headless_is_fullscreen(void)
+{
+    return s_headless_fullscreen;
+}
+
 int alicehub_macos_fullscreen_safe_top_inset(SDL_Window *window)
 {
     if (!window || !gfx_is_fullscreen() || ![NSThread isMainThread])
         return 0;
     @autoreleasepool {
-        Class sdlWinClass = NSClassFromString(@"SDLWindow");
-        NSWindow *target = nil;
-        for (NSWindow *w in NSApp.windows) {
-            if (sdlWinClass && [w isKindOfClass:sdlWinClass] && w.isVisible) {
-                target = w;
-                break;
-            }
-        }
-        NSScreen *screen = target.screen ?: [NSScreen mainScreen];
+        NSWindow *target = resolve_sdl_nswindow(window);
+        if (target && !alicehub_macos_is_headless() && !target.isVisible)
+            target = nil;
+        NSScreen *screen = (target ? target.screen : nil) ?: [NSScreen mainScreen];
         if (!screen)
             return 0;
         CGFloat safeTop = query_screen_notch_top_points(screen);
@@ -306,7 +445,7 @@ void alicehub_macos_bind_drawable(SDL_Window *window, const SDL_Rect *viewport)
     glViewport(s_last_drawable_vp[0], s_last_drawable_vp[1], s_last_drawable_vp[2], s_last_drawable_vp[3]);
 }
 
-static void apply_window_size_centered(SDL_Window *window, int target_w, int target_h)
+static void apply_window_size_internal(SDL_Window *window, int target_w, int target_h, bool fit_usable_area)
 {
     if (!window || target_w <= 0 || target_h <= 0)
         return;
@@ -314,28 +453,42 @@ static void apply_window_size_centered(SDL_Window *window, int target_w, int tar
         gfx_set_fullscreen(false);
 
     int display_id = SDL_GetWindowDisplayIndex(window);
+    if (display_id < 0)
+        display_id = 0;
     SDL_Rect bounds = { 0, 0, target_w, target_h };
-    if (display_id >= 0 && SDL_GetDisplayUsableBounds(display_id, &bounds) == 0) {
+    if (SDL_GetDisplayUsableBounds(display_id, &bounds) == 0) {
         int border_top = 0, border_left = 0, border_bot = 0, border_right = 0;
-        SDL_GetWindowBordersSize(window, &border_top, &border_left, &border_bot, &border_right);
+        if (SDL_GetWindowBordersSize(window, &border_top, &border_left, &border_bot, &border_right) < 0) {
+            border_top = border_left = border_bot = border_right = 0;
+        }
         int avail_w = bounds.w - (border_left + border_right);
         int avail_h = bounds.h - (border_top + border_bot);
-        if (avail_w > 0 && avail_h > 0 && (target_w > avail_w || target_h > avail_h)) {
+        if (avail_w > 0 && avail_h > 0 && (fit_usable_area || target_w > avail_w || target_h > avail_h)) {
             double sx = (double)avail_w / (double)target_w;
             double sy = (double)avail_h / (double)target_h;
             double scale = sx < sy ? sx : sy;
-            target_w = (int)(target_w * scale);
-            target_h = (int)(target_h * scale);
+            target_w = max(1, (int)(target_w * scale));
+            target_h = max(1, (int)(target_h * scale));
         }
         SDL_SetWindowSize(window, target_w, target_h);
-        int pos_x = bounds.x + (bounds.w - target_w) / 2;
+        int pos_x = bounds.x + border_left + (avail_w - target_w) / 2;
         int pos_y = bounds.y + border_top + (avail_h - target_h) / 2;
         SDL_SetWindowPosition(window, pos_x, pos_y);
     } else {
         SDL_SetWindowSize(window, target_w, target_h);
         SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     }
+    if (alicehub_macos_is_headless()) {
+        @autoreleasepool {
+            enforce_headless_nswindow(resolve_sdl_nswindow(window));
+        }
+    }
     gfx_update_screen_scale();
+}
+
+static void apply_window_size_centered(SDL_Window *window, int target_w, int target_h)
+{
+    apply_window_size_internal(window, target_w, target_h, false);
 }
 
 char *alicehub_macos_default_screenshot_path(void)
@@ -404,7 +557,7 @@ static void autoinput_parse(void)
         struct autoinput_step st = { .at_ms = (uint32_t)at };
         if (!strcmp(verb, "click") && arg) {
             st.kind = AUTOINPUT_CLICK;
-            if (sscanf(arg, "%d:%d", &st.x, &st.y) != 2)
+            if (sscanf(arg, "%d,%d", &st.x, &st.y) != 2 && sscanf(arg, "%d:%d", &st.x, &st.y) != 2)
                 continue;
         } else if (!strcmp(verb, "key") && arg) {
             st.kind = AUTOINPUT_KEY;
@@ -480,6 +633,91 @@ static void autoinput_push_click(SDL_Window *window, int gx, int gy)
     }
 }
 
+struct pending_key_release {
+    SDL_Keycode key;
+    Uint32 windowID;
+    int frames_left;
+};
+#define MAX_PENDING_KEY_RELEASES 16
+static struct pending_key_release s_pending_key_releases[MAX_PENDING_KEY_RELEASES];
+static size_t s_nr_pending_key_releases = 0;
+
+static void autoinput_push_key_event(Uint32 windowID, SDL_Keycode key, bool pressed)
+{
+    SDL_Event ev = {0};
+    ev.type = pressed ? SDL_KEYDOWN : SDL_KEYUP;
+    ev.key.timestamp = SDL_GetTicks();
+    ev.key.windowID = windowID;
+    ev.key.state = pressed ? SDL_PRESSED : SDL_RELEASED;
+    ev.key.keysym.sym = key;
+    ev.key.keysym.scancode = SDL_GetScancodeFromKey(key);
+    SDL_PushEvent(&ev);
+}
+
+static void autoinput_tick_pending_keys(bool flush_all)
+{
+    size_t write_idx = 0;
+    for (size_t i = 0; i < s_nr_pending_key_releases; i++) {
+        struct pending_key_release kr = s_pending_key_releases[i];
+        kr.frames_left--;
+        if (flush_all || kr.frames_left <= 0) {
+            autoinput_push_key_event(kr.windowID, kr.key, false);
+        } else {
+            s_pending_key_releases[write_idx++] = kr;
+        }
+    }
+    s_nr_pending_key_releases = write_idx;
+}
+
+static BOOL headless_dispatch_menu_key_equivalent(NSMenu *menu, NSString *keyChar, NSEventModifierFlags targetMods, NSString **outMatchedTitle)
+{
+    if (!menu || !keyChar || keyChar.length == 0)
+        return NO;
+    const NSEventModifierFlags kMask = (NSEventModifierFlagCommand |
+                                        NSEventModifierFlagOption |
+                                        NSEventModifierFlagControl |
+                                        NSEventModifierFlagShift);
+    NSEventModifierFlags wanted = targetMods & kMask;
+    NSString *wantedKey = [keyChar lowercaseString];
+    if (menu.delegate && [menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) {
+        [menu.delegate menuNeedsUpdate:menu];
+    }
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.hasSubmenu && item.submenu) {
+            if (headless_dispatch_menu_key_equivalent(item.submenu, keyChar, targetMods, outMatchedTitle))
+                return YES;
+            continue;
+        }
+        NSString *eq = item.keyEquivalent;
+        if (!eq || eq.length == 0 || !item.action)
+            continue;
+        NSEventModifierFlags itemMods = item.keyEquivalentModifierMask & kMask;
+        if (eq.length == 1) {
+            unichar uc = [eq characterAtIndex:0];
+            if (uc >= 'A' && uc <= 'Z')
+                itemMods |= NSEventModifierFlagShift;
+        }
+        if (itemMods == wanted && [[eq lowercaseString] isEqualToString:wantedKey]) {
+            BOOL enabled = item.isEnabled;
+            if (item.target) {
+                if (![item.target respondsToSelector:item.action]) {
+                    enabled = NO;
+                } else if ([item.target respondsToSelector:@selector(validateMenuItem:)]) {
+                    enabled = [(id<NSMenuItemValidation>)item.target validateMenuItem:item];
+                } else {
+                    enabled = YES;
+                }
+            }
+            if (!enabled)
+                continue;
+            if (outMatchedTitle)
+                *outMatchedTitle = [item.title copy];
+            return [NSApp sendAction:item.action to:item.target from:item];
+        }
+    }
+    return NO;
+}
+
 static void autoinput_run(SDL_Window *window)
 {
     static bool s_parsed = false;
@@ -489,30 +727,43 @@ static void autoinput_run(SDL_Window *window)
         autoinput_parse();
         s_start = SDL_GetTicks();
     }
+    if (s_nr_pending_key_releases > 0)
+        autoinput_tick_pending_keys(false);
     uint32_t elapsed = SDL_GetTicks() - s_start;
-    while (s_next_autoinput < s_nr_autoinput && s_autoinput[s_next_autoinput].at_ms <= elapsed) {
+    if (s_next_autoinput < s_nr_autoinput && s_autoinput[s_next_autoinput].at_ms <= elapsed) {
         struct autoinput_step *st = &s_autoinput[s_next_autoinput++];
         switch (st->kind) {
         case AUTOINPUT_CLICK:
             autoinput_push_click(window, st->x, st->y);
             break;
-        case AUTOINPUT_KEY:
-            for (int i = 0; i < 2; i++) {
-                SDL_Event ev = {0};
-                ev.type = i == 0 ? SDL_KEYDOWN : SDL_KEYUP;
-                ev.key.timestamp = SDL_GetTicks();
-                ev.key.windowID = SDL_GetWindowID(window);
-                ev.key.state = i == 0 ? SDL_PRESSED : SDL_RELEASED;
-                ev.key.keysym.sym = st->key;
-                ev.key.keysym.scancode = SDL_GetScancodeFromKey(st->key);
-                SDL_PushEvent(&ev);
+        case AUTOINPUT_KEY: {
+            Uint32 wid = SDL_GetWindowID(window);
+            for (size_t i = 0; i < s_nr_pending_key_releases; i++) {
+                if (s_pending_key_releases[i].key == st->key) {
+                    autoinput_push_key_event(s_pending_key_releases[i].windowID, st->key, false);
+                    s_pending_key_releases[i] = s_pending_key_releases[--s_nr_pending_key_releases];
+                    break;
+                }
+            }
+            autoinput_push_key_event(wid, st->key, true);
+            if (s_nr_pending_key_releases < MAX_PENDING_KEY_RELEASES) {
+                s_pending_key_releases[s_nr_pending_key_releases++] = (struct pending_key_release){
+                    .key = st->key,
+                    .windowID = wid,
+                    .frames_left = 2,
+                };
+            } else {
+                autoinput_push_key_event(wid, st->key, false);
             }
             break;
+        }
         case AUTOINPUT_SHOT:
             if (gfx_main_surface())
                 gfx_save_texture(gfx_main_surface(), st->path, ALCG_PNG);
             break;
         case AUTOINPUT_QUIT: {
+            if (s_nr_pending_key_releases > 0)
+                autoinput_tick_pending_keys(true);
             SDL_Event ev = { .type = SDL_QUIT };
             SDL_PushEvent(&ev);
             break;
@@ -525,7 +776,8 @@ static void autoinput_run(SDL_Window *window)
             SDL_GetWindowSize(window, &ww, &wh);
             SDL_GL_GetDrawableSize(window, &dw, &dh);
             SDL_GetWindowPosition(window, &wx, &wy);
-            NSScreen *screen = [NSScreen mainScreen];
+            NSWindow *nswin = resolve_sdl_nswindow(window);
+            NSScreen *screen = (nswin ? nswin.screen : nil) ?: [NSScreen mainScreen];
             CGFloat notchPt = query_screen_notch_top_points(screen);
             NSLog(@"WINFO window=%dx%d@(%d,%d) drawable=%dx%d safeInset=%d glvp=%d,%d,%dx%d fullscreen=%d vsync=%d fps=%.1f screen=%@ visible=%@ safeTop=%.0f maxFPS=%ld",
                   ww, wh, wx, wy, dw, dh, alicehub_macos_fullscreen_safe_top_inset(window),
@@ -537,40 +789,81 @@ static void autoinput_run(SDL_Window *window)
         }
         case AUTOINPUT_MENUKEY:
         case AUTOINPUT_POSTKEY: {
-            // ANSI virtual key codes for a..z (menus match on the key code too)
+            // ANSI virtual key codes for a..z and 0..9 (menus match on the key code too)
             static const unsigned short kAnsiLetterCodes[26] = {
                 0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6
             };
-            char c = st->path[0];
-            unsigned short code = (c >= 'a' && c <= 'z') ? kAnsiLetterCodes[c - 'a'] : 0;
+            const char *p = st->path;
+            NSEventModifierFlags mods = NSEventModifierFlagCommand;
+            while (*p == '^' || *p == '~' || *p == '$') {
+                if (*p == '^')
+                    mods |= NSEventModifierFlagControl;
+                else if (*p == '~')
+                    mods |= NSEventModifierFlagOption;
+                else if (*p == '$')
+                    mods |= NSEventModifierFlagShift;
+                p++;
+            }
+            char c = p[0];
+            unsigned short code = 0;
+            if (c >= 'a' && c <= 'z') {
+                code = kAnsiLetterCodes[c - 'a'];
+            } else if (c >= 'A' && c <= 'Z') {
+                code = kAnsiLetterCodes[(c - 'A')];
+                mods |= NSEventModifierFlagShift;
+            } else if (c == '0') {
+                code = 29;
+            }
+            NSString *keyChar = c ? [NSString stringWithFormat:@"%c", c] : @"";
             if (st->kind == AUTOINPUT_POSTKEY) {
-                NSString *k = [NSString stringWithUTF8String:st->path];
-                NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow;
+                NSWindow *w = (NSApp.keyWindow ?: NSApp.mainWindow) ?: resolve_sdl_nswindow(window);
+                NSInteger winNum = w ? w.windowNumber : 0;
                 for (int i = 0; i < 2; i++) {
                     NSEvent *e = [NSEvent keyEventWithType:(i == 0 ? NSEventTypeKeyDown : NSEventTypeKeyUp)
                                                   location:NSZeroPoint
-                                             modifierFlags:NSEventModifierFlagCommand
+                                             modifierFlags:mods
                                                  timestamp:[[NSProcessInfo processInfo] systemUptime]
-                                              windowNumber:w.windowNumber context:nil characters:k
-                               charactersIgnoringModifiers:k isARepeat:NO keyCode:code];
+                                              windowNumber:winNum context:nil characters:keyChar
+                               charactersIgnoringModifiers:[keyChar lowercaseString] isARepeat:NO keyCode:code];
                     [NSApp postEvent:e atStart:NO];
                 }
-                NSLog(@"POSTKEY cmd-%@ queued (key window: %@)", k, w.title ?: @"none");
+                NSLog(@"POSTKEY cmd-%s queued (key window: %@)", st->path, w.title ?: @"none");
                 break;
             }
-            NSString *key = [NSString stringWithUTF8String:st->path];
-            NSWindow *keyWin = NSApp.keyWindow ?: NSApp.mainWindow;
-            NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
-                                      modifierFlags:NSEventModifierFlagCommand
-                                          timestamp:[[NSProcessInfo processInfo] systemUptime]
-                                       windowNumber:keyWin.windowNumber context:nil characters:key
-                        charactersIgnoringModifiers:key isARepeat:NO keyCode:code];
-            BOOL handled = [[NSApp mainMenu] performKeyEquivalent:ev];
+            BOOL handled = NO;
+            NSString *matchedTitle = nil;
+            if (alicehub_macos_is_headless() || !NSApp.isActive) {
+                // AppKit's NSCocoaMenuImpl suppresses performKeyEquivalent action dispatch
+                // when NSApp is inactive (which is mandatory in zero-interference headless mode).
+                handled = headless_dispatch_menu_key_equivalent(NSApp.mainMenu, keyChar, mods, &matchedTitle);
+            } else {
+                NSWindow *keyWin = (NSApp.keyWindow ?: NSApp.mainWindow) ?: resolve_sdl_nswindow(window);
+                NSInteger winNum = keyWin ? keyWin.windowNumber : 0;
+                NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                          modifierFlags:mods
+                                              timestamp:[[NSProcessInfo processInfo] systemUptime]
+                                           windowNumber:winNum context:nil characters:keyChar
+                            charactersIgnoringModifiers:[keyChar lowercaseString] isARepeat:NO keyCode:code];
+                handled = [[NSApp mainMenu] performKeyEquivalent:ev];
+            }
+            NSEvent *queued = nil;
+            while ((queued = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                                untilDate:[NSDate distantPast]
+                                                   inMode:NSDefaultRunLoopMode
+                                                  dequeue:YES]) != nil) {
+                [NSApp sendEvent:queued];
+            }
+            Class sdlWindowCls = NSClassFromString(@"SDLWindow");
+            int auxWins = 0;
+            for (NSWindow *aw in NSApp.windows) {
+                if (aw.isVisible && !aw.isMiniaturized && (!sdlWindowCls || ![aw isKindOfClass:sdlWindowCls]))
+                    auxWins++;
+            }
             NSMutableArray<NSString *> *titles = [NSMutableArray array];
             for (NSMenuItem *item in NSApp.mainMenu.itemArray)
                 [titles addObject:item.title ?: @"?"];
-            NSLog(@"MENUKEY cmd-%@ handled=%d menus=[%@]", key, (int)handled,
-                  [titles componentsJoinedByString:@" | "]);
+            NSLog(@"MENUKEY cmd-%s handled=%d menus=[%@] item=[%@] auxWins=%d", st->path, (int)handled,
+                  [titles componentsJoinedByString:@" | "], matchedTitle ?: @"", auxWins);
             break;
         }
         case AUTOINPUT_UISHOT: {
@@ -580,6 +873,9 @@ static void autoinput_run(SDL_Window *window)
                 if (!w.isVisible || (sdlWindow && [w isKindOfClass:sdlWindow]))
                     continue;
                 NSView *v = w.contentView;
+                if (!v || NSIsEmptyRect(v.bounds))
+                    continue;
+                [v layoutSubtreeIfNeeded];
                 NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
                 if (!rep)
                     continue;
@@ -597,7 +893,8 @@ static void autoinput_run(SDL_Window *window)
         }
         case AUTOINPUT_STATE: {
             char *js = modifier_api_get_live_state_json();
-            NSLog(@"STATE %s", js ? js : "(null)");
+            fprintf(stderr, "STATE %s\n", js ? js : "(null)");
+            fflush(stderr);
             free(js);
             break;
         }
@@ -609,6 +906,7 @@ void alicehub_macos_on_frame(SDL_Window *window)
 {
     static uint64_t s_frame_counter = 0;
     s_frame_counter++;
+    system_service_note_frame_presented();
     pace_vsync_60fps_on_high_refresh(window);
     autoinput_run(window);
     const char *autoshot_path = getenv("ALICEHUB_AUTOSHOT_PATH");
@@ -622,6 +920,7 @@ void alicehub_macos_on_frame(SDL_Window *window)
 
     bool do_fs = false;
     bool do_reset = false;
+    bool do_fit = false;
     int req_w = 0, req_h = 0;
     bool do_shot = false;
     alicehub_macos_screenshot_done_fn shot_cb = NULL;
@@ -636,6 +935,10 @@ void alicehub_macos_on_frame(SDL_Window *window)
     if (s_pending_reset_window) {
         do_reset = true;
         s_pending_reset_window = false;
+    }
+    if (s_pending_fit_desktop) {
+        do_fit = true;
+        s_pending_fit_desktop = false;
     }
     if (s_pending_win_w > 0 && s_pending_win_h > 0) {
         req_w = s_pending_win_w;
@@ -658,20 +961,25 @@ void alicehub_macos_on_frame(SDL_Window *window)
 
     if (do_vsync) {
         gfx_set_wait_vsync(vsync_val);
-        system_service_sync_wait_vsync(vsync_val);
+        system_service_persist_wait_vsync(vsync_val);
     }
     if (do_fs) {
         gfx_toggle_fullscreen();
     }
-    if (do_reset) {
+    if (do_fit) {
+        apply_window_size_internal(window, config.view_width, config.view_height, true);
+    } else if (do_reset) {
         apply_window_size_centered(window, config.view_width, config.view_height);
     } else if (req_w > 0 && req_h > 0) {
         apply_window_size_centered(window, req_w, req_h);
     }
     if (do_shot) {
         char *path = alicehub_macos_default_screenshot_path();
-        bool ok = gfx_save_texture(gfx_main_surface(), path, ALCG_PNG) != 0;
-        if (shot_cb) {
+        bool ok = path && gfx_main_surface() && gfx_save_texture(gfx_main_surface(), path, ALCG_PNG) != 0;
+        if (ok) {
+            NOTICE("Screenshot saved to %s", path);
+        }
+        if (shot_cb && path) {
             char *path_copy = strdup(path);
             dispatch_async(dispatch_get_main_queue(), ^{
                 shot_cb(path_copy, ok);
@@ -699,6 +1007,8 @@ void alicehub_macos_request_window_size(int width, int height)
     pthread_mutex_lock(&s_cmd_mutex);
     s_pending_win_w = width;
     s_pending_win_h = height;
+    s_pending_reset_window = false;
+    s_pending_fit_desktop = false;
     pthread_mutex_unlock(&s_cmd_mutex);
 }
 
@@ -706,6 +1016,19 @@ void alicehub_macos_request_reset_window(void)
 {
     pthread_mutex_lock(&s_cmd_mutex);
     s_pending_reset_window = true;
+    s_pending_fit_desktop = false;
+    s_pending_win_w = 0;
+    s_pending_win_h = 0;
+    pthread_mutex_unlock(&s_cmd_mutex);
+}
+
+void alicehub_macos_request_fit_desktop(void)
+{
+    pthread_mutex_lock(&s_cmd_mutex);
+    s_pending_fit_desktop = true;
+    s_pending_reset_window = false;
+    s_pending_win_w = 0;
+    s_pending_win_h = 0;
     pthread_mutex_unlock(&s_cmd_mutex);
 }
 
@@ -738,16 +1061,91 @@ void alicehub_macos_open_manual(const char *path)
 {
     if (!path || !path[0])
         return;
-    char *copy = strdup(path);
-    if (!copy)
+    if (alicehub_macos_is_headless()) {
+        NSLog(@"HEADLESS: suppressed open_manual(%s)", path);
+        return;
+    }
+    char *resolved = NULL;
+    if (path[0] == '/') {
+        resolved = strdup(path);
+    } else if (config.game_dir && config.game_dir[0]) {
+        char *norm = strdup(path);
+        if (norm) {
+            for (char *p = norm; *p; p++) {
+                if (*p == '\\')
+                    *p = '/';
+            }
+            resolved = gamedir_path_icase(norm);
+            if (!resolved)
+                resolved = path_join(config.game_dir, norm);
+            free(norm);
+        }
+    } else {
+        resolved = strdup(path);
+    }
+    if (!resolved)
         return;
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            NSString *nsPath = [NSString stringWithUTF8String:copy];
-            free(copy);
+            NSString *nsPath = [NSString stringWithUTF8String:resolved];
+            free(resolved);
             if (nsPath && [[NSFileManager defaultManager] isReadableFileAtPath:nsPath]) {
                 [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:nsPath]];
             }
         }
     });
+}
+
+void alicehub_macos_paste_text(const char *utf8)
+{
+    if (!utf8 || !utf8[0])
+        return;
+    // Extract first single line (strip leading/trailing CR/LF) and push valid
+    // UTF-8 codepoint chunks <= 31 bytes (SDL_TEXTINPUTEVENT_TEXT_SIZE - 1).
+    while (*utf8 == '\r' || *utf8 == '\n')
+        utf8++;
+    size_t total = strcspn(utf8, "\r\n");
+    if (total == 0)
+        return;
+    if (total > 512)
+        total = 512;
+
+    Uint32 wid = s_sdl_window ? SDL_GetWindowID(s_sdl_window) : 0;
+    size_t pos = 0;
+    while (pos < total) {
+        size_t chunk_end = pos;
+        while (chunk_end < total) {
+            unsigned char lead = (unsigned char)utf8[chunk_end];
+            size_t cp_len = 1;
+            if ((lead & 0x80u) == 0) {
+                cp_len = 1;
+            } else if ((lead & 0xE0u) == 0xC0u) {
+                cp_len = 2;
+            } else if ((lead & 0xF0u) == 0xE0u) {
+                cp_len = 3;
+            } else if ((lead & 0xF8u) == 0xF0u) {
+                cp_len = 4;
+            }
+            if (chunk_end + cp_len > total) {
+                // Incomplete trailing UTF-8 sequence; stop cleanly at boundary.
+                total = chunk_end;
+                break;
+            }
+            if ((chunk_end - pos) + cp_len >= SDL_TEXTINPUTEVENT_TEXT_SIZE)
+                break;
+            chunk_end += cp_len;
+        }
+        size_t chunk_len = chunk_end - pos;
+        if (chunk_len == 0)
+            break;
+        SDL_Event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = SDL_TEXTINPUT;
+        ev.text.timestamp = SDL_GetTicks();
+        ev.text.windowID = wid;
+        memcpy(ev.text.text, utf8 + pos, chunk_len);
+        ev.text.text[chunk_len] = '\0';
+        SDL_PushEvent(&ev);
+        pos = chunk_end;
+    }
 }

@@ -174,6 +174,7 @@ class TestRance03VolumeRegressions(unittest.TestCase):
 struct config config;
 bool game_rance10 = false;
 bool game_dohnadohna = false;
+bool game_maman = false;
 bool game_evenicle2 = false;
 bool game_rance03 = true;
 bool game_ixseal = false;
@@ -360,10 +361,11 @@ int main(void) {
     assert(close_calls == 0);
     mixer_set_app_backgrounded(true);
     mixer_handle_device_removed(2); assert(close_calls == 0);
-    service_audio_device(); assert(close_calls == 1 && open_calls == 4);
+    service_audio_device(); assert(close_calls == 1 && open_calls == 3 && audio_device == 0);
     assert(atomic_load(&output_paused));
-    audio_callback(NULL, (Uint8*)pcm, sizeof(pcm));
     mixer_set_app_backgrounded(false);
+    service_audio_device(); assert(close_calls == 1 && open_calls == 4 && audio_device != 0);
+    audio_callback(NULL, (Uint8*)pcm, sizeof(pcm));
     advance_audio_clock(test_ticks = 2250);
     mixer_retry_audio_device(); assert(close_calls == 1);
     test_ticks = 3000;
@@ -537,6 +539,7 @@ int main(void) {
 struct config config;
 bool game_rance10 = false;
 bool game_dohnadohna = false;
+bool game_maman = false;
 bool game_evenicle2 = false;
 bool game_rance03 = true;
 bool game_ixseal = false;
