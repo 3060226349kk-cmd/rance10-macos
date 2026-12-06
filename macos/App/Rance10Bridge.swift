@@ -401,9 +401,10 @@ enum Rance10Bridge {
     private static let supersamplingDefaultsKey = "Rance10Supersampling"
 
     /// Renders runtime text and UI surfaces at 2x Retina density (3840x2160 internal FBO).
+    /// Enabled by default now that dilated outline glyphs are cached in GL_R8.
     /// Read once at launch; changes apply on next restart.
     static var supersampling: Bool {
-        get { (Rance10Paths.prefObject(forKey: supersamplingDefaultsKey) as? NSNumber)?.boolValue ?? false }
+        get { (Rance10Paths.prefObject(forKey: supersamplingDefaultsKey) as? NSNumber)?.boolValue ?? true }
         set { Rance10Paths.setPref(newValue, forKey: supersamplingDefaultsKey) }
     }
 

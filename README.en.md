@@ -62,7 +62,7 @@ GAME_DIR="/path/to/Rance10" macos/build-app.sh
 - Per-screen refresh-rate awareness locks >60 Hz ProMotion panels to a steady 60 fps (protected against imported PC `GameConfig.asd` disabling VSync) while keeping 60 Hz panels on native VSync. OP movies can be skipped with a single click, Return, Space, or Esc; two-finger trackpad scrolling accumulates precise deltas.
 - Menus (in Simplified Chinese):
   - 编辑 (Edit): Undo/Cut/Copy/Paste/Select All supporting `⌘V` paste into in-game text fields and safe multi-byte CJK backspace
-  - 显示与缩放 (Display & Scaling): single full-screen entry (`⌃⌘F`, notch-safe), window size presets (including `1920×1080` and `⌘0` fit desktop), UI font and scrollbar scaling, Retina 2× text supersampling (off by default, applies after a restart), lossless screenshots (`⇧⌘S`, yielding `⌘S` to the save editor)
+  - 显示与缩放 (Display & Scaling): single full-screen entry (`⌃⌘F`, notch-safe), window size presets (including `1920×1080` and `⌘0` fit desktop), UI font and scrollbar scaling, Retina 2× text supersampling (on by default, `3840×2160` internal FBO; toggle preserved in menu & modifier panel, applies after a restart), lossless screenshots (`⇧⌘S`, yielding `⌘S` to the save editor)
   - 修改器 (Modifier): live in-game modifier panel (`⌘M`; Minimize moved to `⌥⌘M`), clear all locks
   - 存档与帮助 (Saves & Help): save & NG+ global editor (`⇧⌘E` toggle; includes 22 global NG+ fields, `allStatusPer`, 4-nation arrays, natural slot sorting), verified ZIP save backups, PC save import (auto-detecting `SaveData`), whitelist full-recollection import (protected against stale-RAM overwrite on quit), keyboard/trackpad guide, digital manual, engine log, choosing the game folder again
 
