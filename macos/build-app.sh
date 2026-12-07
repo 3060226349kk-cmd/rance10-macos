@@ -275,17 +275,19 @@ codesign --force --sign - "$STAGE_BUNDLE/Contents/Frameworks/libGLESv2.dylib"
 codesign --force --deep --sign - "$STAGE_BUNDLE"
 codesign --verify --deep --strict --verbose=2 "$STAGE_BUNDLE"
 
-# 8. Atomic install (move any previous bundle to Trash as a rollback copy)
+# 8. Atomic install (move any previous bundle to Trash as .app.old so emptying Trash won't trigger
+# Launch Services unregister and evict the app from macOS Apps -> Games; rename back to .app to roll back)
 mkdir -p "$APP_OUT_DIR"
 if [[ -e "$APP_BUNDLE" ]]; then
+  mkdir -p "$HOME/.Trash"
   TS="$(date +%Y%m%d-%H%M%S)"
-  TRASH_COPY="$HOME/.Trash/${APP_NAME}_backup_${TS}.app"
+  TRASH_COPY="$HOME/.Trash/${APP_NAME}_backup_${TS}.app.old"
   while [[ -e "$TRASH_COPY" ]]; do
     TS="${TS}_1"
-    TRASH_COPY="$HOME/.Trash/${APP_NAME}_backup_${TS}.app"
+    TRASH_COPY="$HOME/.Trash/${APP_NAME}_backup_${TS}.app.old"
   done
   mv "$APP_BUNDLE" "$TRASH_COPY"
-  echo "Moved previous app bundle to Trash: $TRASH_COPY"
+  echo "Moved previous app bundle to Trash (rename back to .app to roll back): $TRASH_COPY"
 fi
 mv "$STAGE_BUNDLE" "$APP_BUNDLE"
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
